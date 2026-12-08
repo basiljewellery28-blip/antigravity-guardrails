@@ -21,7 +21,7 @@ Automated unit tests check that isolated functions return expected outputs, but 
 
 ## Worst-Case Data
 
-Fill one named component with hard but plausible values, injected only at the mock or fixture boundary (a real database or remote API stays untouched):
+Fill each component under audit with hard but plausible values, injected only at the mock or fixture boundary (a real database or remote API stays untouched):
 
 - **Names**: diacritics (`Zoë Ñúñez-Øberg`), CJK, right-to-left (Arabic, Hebrew), emoji with ZWJ sequences.
 - **Unbreakable strings**: long emails and URLs, German and Finnish compound words.
@@ -32,7 +32,7 @@ Check each rendered value against its real limit (schema column, validator, `max
 ## QA Execution Loop
 
 1. **MAP**: Identify every entry point and decision branch in the feature.
-2. **MATRIX**: Generate a table of specific test cases covering each dimension.
+2. **MATRIX**: Generate a table of specific test cases covering each dimension, plus the worst-case data pass.
 3. **EXECUTE**: Run automated tests or execute scenarios via browser tools.
 4. **DOCUMENT**: Record test artifacts, screenshots, and response times.
 5. **CERTIFY**: Issue formal QA sign-off only when all critical and blocker items pass.

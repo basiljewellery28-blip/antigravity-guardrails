@@ -12,7 +12,7 @@ Shipping software is an operational discipline. Rushing a release without pre-fl
 ## Pre-Flight Release Checklist
 
 ```
-[ ] 1. TESTS      → Every automated test passes (a pass rate, not a coverage target)
+[ ] 1. TESTS      → Every automated test passes
 [ ] 2. BUILD      → Zero compiler warnings, zero linter/typecheck errors
 [ ] 3. SECURITY   → Zero high/critical CVEs; zero leaked secrets
 [ ] 4. MIGRATION  → Schema migrations verified backwards-compatible
