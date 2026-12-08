@@ -19,6 +19,16 @@ Automated unit tests check that isolated functions return expected outputs, but 
 | **State Transitions** | Concurrency & race conditions | Rapid double clicks, tab switching, stale token expiration |
 | **Cross-Platform** | Device & browser variants | Mobile viewport, responsive breakpoints, light/dark themes |
 
+## Worst-Case Data
+
+Fill one named component with hard but plausible values, injected only at the mock or fixture boundary (a real database or remote API stays untouched):
+
+- **Names**: diacritics (`Zoë Ñúñez-Øberg`), CJK, right-to-left (Arabic, Hebrew), emoji with ZWJ sequences.
+- **Unbreakable strings**: long emails and URLs, German and Finnish compound words.
+- **Shape**: locale-formatted numbers (`1.234.567,89`), long lists, every optional field missing.
+
+Check each rendered value against its real limit (schema column, validator, `maxLength`) and flag front-end/back-end mismatches. Render empty, one and many states at 320 px, the widest layout, 200% zoom, dark mode and RTL. Grade each finding **Broken**, **Ugly** or **Fragile**, each with its fix.
+
 ## QA Execution Loop
 
 1. **MAP**: Identify every entry point and decision branch in the feature.
