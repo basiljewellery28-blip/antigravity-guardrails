@@ -38,7 +38,7 @@ All commit messages must adhere to the Conventional Commits specification:
 1. **Atomic Commits**: Each commit represents exactly one logical increment with passing tests. Never mix refactorings with behavioral changes.
 2. **Short-Lived Branches**: Branches should live less than 48 hours. Integrate into `main` continuously.
 3. **No Machine Artifacts**: Never commit `.env`, `node_modules`, IDE settings, or OS-generated files (`Thumbs.db`, `.DS_Store`).
-4. **Clean Rebase**: Rebase feature branches on top of `main` before merging to maintain linear history.
+4. **Merge, Don't Rewrite**: Merge `main` into the branch to update it; rebase only a local branch that has never been pushed.
 
 ## Verification Gate
 
