@@ -23,7 +23,7 @@ Autonomous coding agents can enter infinite loops, repeatedly retry failing comm
 1. **TRIP**: Immediately stop further tool invocations or loop iterations.
 2. **AUDIT**: Query active tasks via `manage_task` (Action: `list`) or `manage_subagents` (Action: `list`).
 3. **TERMINATE**: Kill orphaned background tasks via `manage_task` (Action: `kill`).
-4. **ISOLATE**: Write the failure state to a local crash summary before restarting cleanly.
+4. **ISOLATE**: Write the failure state to a local crash summary before restarting cleanly. List every scheduled or background watcher (cron jobs, monitors, loops) in it, so the restart re-creates the healthy ones.
 
 ## Automated Circuit Breaker Script
 

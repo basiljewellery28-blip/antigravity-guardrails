@@ -26,4 +26,5 @@ Before engineering begins, review proposals through a founder and CEO lens. High
 - [ ] **Architecture Sanity**: Does this introduce unnecessary microservices, external dependencies, or complex state machines?
 - [ ] **Rollback Feasibility**: If this deployment fails at 2:00 AM, is rollback instantaneous and non-destructive?
 - [ ] **Non-Negotiables**: Are security, latency, and data integrity guarantees explicit?
+- [ ] **Concrete Harm Only**: Does each restriction or restrictive default this review proposes name the concrete harm it prevents (public exposure, secret leak, authorization or injection risk, data loss, spend), and state what it costs users?
 
