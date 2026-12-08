@@ -18,6 +18,7 @@ fi
 
 # Match the file name, not a substring: "auth.login.ts" or "app.environment.ts" are not artifacts,
 # and committed templates (.env.example) are meant to exist.
+# v1 is pinned because the path is read from column 4 onwards, which only v1's layout guarantees.
 STRAY=$(git status --porcelain=v1 --untracked-files=all 2>/dev/null | cut -c4- | tr -d '"' |
     grep -E '(^|/)(\.env(\.[^/]*)?|Thumbs\.db|\.DS_Store)$|\.log$|(^|/)node_modules/' |
     grep -vE '\.(example|sample|template)$' || true)

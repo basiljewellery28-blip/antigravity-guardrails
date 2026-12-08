@@ -35,6 +35,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # Match the file name, not a substring: "auth.login.ts" or "app.environment.ts" are not artifacts,
 # and committed templates (.env.example) are meant to exist.
+# v1 is pinned because the path is read from column 4 onwards, which only v1's layout guarantees.
 $statusOutput = @(git status --porcelain=v1 --untracked-files=all 2>$null)
 $strayArtifacts = @($statusOutput | Where-Object {
     $path = $_.Substring(3).Trim('"')
