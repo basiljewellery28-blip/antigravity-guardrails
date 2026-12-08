@@ -1,6 +1,6 @@
 ---
 name: performance-optimization
-description: Diagnoses, measures, and enforces performance thresholds across Web Vitals (LCP, INP, CLS), API latency, query budgets (N+1 queries), and bundle size limits. Use when optimizing frontend or backend code, reducing memory footprints, fixing slow endpoints, or establishing automated performance budgets.
+description: Diagnoses, measures, and enforces performance thresholds across Web Vitals (LCP, INP, CLS), API latency, query budgets (N+1 queries), and bundle size limits. Use when optimizing frontend or backend code, reducing memory footprints, fixing slow endpoints, establishing automated performance budgets, or when asked why code is slow, even for an inline snippet.
 ---
 
 # Performance Optimization & Budget Gating
