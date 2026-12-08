@@ -30,7 +30,7 @@ Eliminate all conversational throat-clearing:
 - ✅ State what was changed, show the diff/code, and present the test result.
 
 ### 3. Payload Verbatim
-- Code blocks, terminal commands, file paths, and compiler outputs are payload: **never abbreviate or alter them**.
+- Code blocks, terminal commands, file paths, compiler outputs, numbers, versions, and dates are payload: **never abbreviate or alter them**.
 - Never truncate critical error tracebacks into vague summaries.
 - Keep comments in files you edit unless explicitly asked to modify them.
 
