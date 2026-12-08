@@ -292,6 +292,142 @@ Assert-GateFailure "release .ps1 blocks when the secret scanner is missing" `
 Assert-GateFailure "release .sh blocks when the secret scanner is missing" `
     (Invoke-BashGate (Join-Path $lonelyScripts "verify_release_readiness.sh") $cleanRelease @($cleanRelease)) "BLOCKED"
 
+# --- sync-upstream: pulls clones, copies plain-copy skills, reports the rest -----------------------
+$sync = "skills/sync-upstream/scripts/sync-upstream.ps1"
+
+function Assert-That([string]$Name, [bool]$Condition, $Result) {
+    if ($Condition) {
+        Write-Host "PASS  $Name"
+    } else {
+        Write-Host "FAIL  $Name"
+        if ($Result) { Write-Host ($Result.Output.Trim() -replace '(?m)^', '      ') }
+        $script:failures++
+    }
+}
+
+# A seed repo (where "upstream" commits are made), its bare remote, and a clone under $Root.
+function New-UpstreamClone([string]$Base, [string]$Root, [string]$Name, [hashtable]$Files) {
+    $seed = Join-Path $Base "$Name-seed"
+    git -c init.defaultBranch=main init -q $seed | Out-Null
+    foreach ($k in $Files.Keys) { Write-FixtureFile (Join-Path $seed $k) $Files[$k] }
+    git -C $seed -c core.autocrlf=false add -A | Out-Null
+    git -C $seed commit -q -m "init" | Out-Null
+    $bare = Join-Path $Base "$Name.git"
+    git clone -q --bare $seed $bare | Out-Null
+    git -C $seed remote add origin $bare | Out-Null
+    git clone -q $bare (Join-Path $Root $Name) | Out-Null
+    return $seed
+}
+
+function Push-UpstreamChange([string]$Seed, [hashtable]$Files, [string[]]$Remove = @()) {
+    foreach ($k in $Files.Keys) { Write-FixtureFile (Join-Path $Seed $k) $Files[$k] }
+    foreach ($r in $Remove) { git -C $Seed rm -q -r $r | Out-Null }
+    git -C $Seed -c core.autocrlf=false add -A | Out-Null
+    git -C $Seed commit -q -m "upstream change" | Out-Null
+    git -C $Seed push -q origin main | Out-Null
+}
+
+function Get-Head([string]$Repo) { return (git -C $Repo rev-parse HEAD) }
+
+$savedGitEnv = @{}
+foreach ($v in "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL") {
+    $savedGitEnv[$v] = [Environment]::GetEnvironmentVariable($v)
+    [Environment]::SetEnvironmentVariable($v, $(if ($v -like "*EMAIL") { "test@example.invalid" } else { "test" }))
+}
+try {
+    $base = New-Fixture
+    $root = Join-Path $base "upstream-skills"
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $skillDirA = Join-Path $base "claude-skills"
+    $skillDirB = Join-Path $base "gemini-skills"
+    $skillDirsArg = $skillDirA + [System.IO.Path]::PathSeparator + $skillDirB
+
+    $alphaSeed = New-UpstreamClone $base $root "alpha" @{
+        "skills/skill-a/SKILL.md" = "a v1`n"; "skills/skill-b/SKILL.md" = "b v1`n"; "README.md" = "alpha`n" }
+    $betaSeed = New-UpstreamClone $base $root "beta" @{ "docs/guide.md" = "guide v1`n"; "other.txt" = "x`n" }
+    $gammaSeed = New-UpstreamClone $base $root "gamma" @{ "g.txt" = "g`n" }
+    $deltaSeed = New-UpstreamClone $base $root "delta" @{ "d.txt" = "d`n" }
+    $alpha = Join-Path $root "alpha"; $beta = Join-Path $root "beta"
+    $gamma = Join-Path $root "gamma"; $delta = Join-Path $root "delta"
+    $old = @{ alpha = Get-Head $alpha; beta = Get-Head $beta; gamma = Get-Head $gamma; delta = Get-Head $delta }
+
+    # skill-b is installed and then deleted upstream: it must be reported, never removed.
+    foreach ($d in $skillDirA, $skillDirB) { Write-FixtureFile (Join-Path $d "skill-b/SKILL.md") "b v1`n" }
+
+    Push-UpstreamChange $alphaSeed @{ "skills/skill-a/SKILL.md" = "a v2`n"; "skills/skill-a/ref.md" = "ref`n" } @("skills/skill-b")
+    Push-UpstreamChange $betaSeed @{ "docs/guide.md" = "guide v2`n"; "other.txt" = "y`n" }
+    Push-UpstreamChange $gammaSeed @{ "g.txt" = "g upstream`n" }
+    Write-FixtureFile (Join-Path $gamma "local.txt") "local`n"
+    git -C $gamma -c core.autocrlf=false add -A | Out-Null
+    git -C $gamma commit -q -m "local commit" | Out-Null
+    $old.gamma = Get-Head $gamma
+    Push-UpstreamChange $deltaSeed @{ "d.txt" = "d upstream`n" }
+    Write-FixtureFile (Join-Path $delta "d.txt") "local edit`n"
+
+    $manifestPath = Join-Path $root "sync-manifest.json"
+    $manifest = [ordered]@{ clones = @(
+        [ordered]@{ name = "alpha"; kind = "copy"; skills = @("skills/*"); syncedAt = $old.alpha }
+        [ordered]@{ name = "beta"; kind = "review"; watch = @("docs"); notes = "rewritten in guardrails"
+                    syncedAt = $old.beta; reviewedAt = $old.beta }
+        [ordered]@{ name = "gamma"; kind = "reference"; syncedAt = $old.gamma }
+        [ordered]@{ name = "delta"; kind = "reference"; syncedAt = $old.delta }
+    ) }
+    [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5))
+    $manifestBefore = [System.IO.File]::ReadAllText($manifestPath)
+    $syncArgs = @("-Root", $root, "-SkillDirs", $skillDirsArg)
+
+    # Dry run: report everything, change nothing.
+    $r = Invoke-Gate $sync $base ($syncArgs + "-DryRun")
+    Assert-That "sync dry run exits 0" ($r.ExitCode -eq 0) $r
+    Assert-That "sync dry run reports alpha behind" ($r.Output -match "alpha \| copy \| behind 1") $r
+    Assert-That "sync dry run reports gamma diverged" ($r.Output -match "gamma \| reference \| blocked: diverged") $r
+    Assert-That "sync dry run reports delta dirty" ($r.Output -match "delta \| reference \| blocked: dirty") $r
+    Assert-That "sync dry run lists the watched file for review" ($r.Output -match "docs/guide\.md") $r
+    Assert-That "sync dry run leaves out unwatched files" ($r.Output -notmatch "other\.txt") $r
+    Assert-That "sync dry run reports skill-b removed upstream" ($r.Output -match "removed upstream.*skill-b") $r
+    Assert-That "sync dry run moves no HEAD" ((Get-Head $alpha) -eq $old.alpha -and (Get-Head $beta) -eq $old.beta) $r
+    Assert-That "sync dry run copies nothing" (-not (Test-Path (Join-Path $skillDirA "skill-a"))) $r
+    Assert-That "sync dry run leaves the manifest alone" ([System.IO.File]::ReadAllText($manifestPath) -eq $manifestBefore) $r
+    Assert-That "sync dry run writes no report file" (-not (Test-Path (Join-Path $root "sync-reports"))) $r
+
+    # Real run.
+    $r = Invoke-Gate $sync $base $syncArgs
+    Assert-That "sync run exits 0" ($r.ExitCode -eq 0) $r
+    Assert-That "sync run fast-forwards a clone that is behind" ((Get-Head $alpha) -eq (Get-Head $alphaSeed)) $r
+    Assert-That "sync run fast-forwards the review clone" ((Get-Head $beta) -eq (Get-Head $betaSeed)) $r
+    Assert-That "sync run leaves the diverged clone alone" ((Get-Head $gamma) -eq $old.gamma) $r
+    Assert-That "sync run leaves the dirty clone alone" ((Get-Head $delta) -eq $old.delta -and
+        [System.IO.File]::ReadAllText((Join-Path $delta "d.txt")) -eq "local edit`n") $r
+    $srcHash = (Get-FileHash (Join-Path $alpha "skills/skill-a/SKILL.md")).Hash
+    $copiedOk = $true
+    foreach ($d in $skillDirA, $skillDirB) {
+        $f = Join-Path $d "skill-a/SKILL.md"
+        if (-not (Test-Path $f) -or (Get-FileHash $f).Hash -ne $srcHash -or -not (Test-Path (Join-Path $d "skill-a/ref.md"))) { $copiedOk = $false }
+    }
+    Assert-That "sync run copies the skill into both skill dirs with matching hashes" $copiedOk $r
+    Assert-That "sync run keeps a skill deleted upstream" ((Test-Path (Join-Path $skillDirA "skill-b/SKILL.md")) -and
+        (Test-Path (Join-Path $skillDirB "skill-b/SKILL.md"))) $r
+    $m = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+    $byName = @{}; foreach ($c in $m.clones) { $byName[$c.name] = $c }
+    Assert-That "sync run records the new syncedAt" ($byName["alpha"].syncedAt -eq (Get-Head $alpha)) $r
+    Assert-That "sync run does not advance reviewedAt" ($byName["beta"].reviewedAt -eq $old.beta) $r
+    Assert-That "sync run keeps syncedAt of a blocked clone" ($byName["gamma"].syncedAt -eq $old.gamma) $r
+    Assert-That "sync run writes a report file" (@(Get-ChildItem (Join-Path $root "sync-reports") -Filter *.md -ErrorAction SilentlyContinue).Count -eq 1) $r
+
+    $r = Invoke-Gate $sync $base @("-Root", $root, "-MarkReviewed", "beta")
+    $m = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+    $betaEntry = @($m.clones | Where-Object { $_.name -eq "beta" })[0]
+    Assert-That "sync -MarkReviewed advances reviewedAt to HEAD" ($r.ExitCode -eq 0 -and $betaEntry.reviewedAt -eq (Get-Head $beta)) $r
+
+    $badRoot = New-Fixture
+    [System.IO.File]::WriteAllText((Join-Path $badRoot "sync-manifest.json"), '{ "clones": [ { "name": "x", "kind": "bogus" } ] }')
+    Assert-GateFailure "sync rejects an unknown kind" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) "unknown kind 'bogus'"
+    [System.IO.File]::WriteAllText((Join-Path $badRoot "sync-manifest.json"), '{ "clones": [ { "name": "nope", "kind": "reference", "syncedAt": "" } ] }')
+    Assert-GateFailure "sync fails on a missing clone folder" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) "nope.*not found"
+} finally {
+    foreach ($v in $savedGitEnv.Keys) { [Environment]::SetEnvironmentVariable($v, $savedGitEnv[$v]) }
+}
+
 foreach ($f in $fixtures) { Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction SilentlyContinue }
 
 if ($failures -gt 0) {

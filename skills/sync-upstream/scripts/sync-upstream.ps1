@@ -1,0 +1,404 @@
+<#
+.SYNOPSIS
+    Updates the upstream skill clones and the skills installed from them, and reports what needs a human.
+.DESCRIPTION
+    Reads sync-manifest.json in -Root. For each clone it checks for local edits, fetches, and
+    fast-forwards only a clean clone that is simply behind. Then, by the clone's kind:
+      copy       copy the listed skill folders into every skill dir and verify every file's hash
+      cli        run the listed update commands (pip upgrade, reinstall, mirror)
+      review     report upstream commits and files changed since reviewedAt; change nothing
+      reference  pull only
+    It never resets, deletes or force-pulls. A dirty, diverged or unfetchable clone is reported and left alone.
+    -DryRun fetches and reports, and writes nothing.
+    -MarkReviewed <names> only sets reviewedAt to each clone's HEAD, after the human has reviewed it.
+    Exits 1 on a bad manifest, a missing clone folder, a failed pull, a failed command or a hash mismatch.
+.EXAMPLE
+    .\sync-upstream.ps1 -DryRun
+    .\sync-upstream.ps1
+    .\sync-upstream.ps1 -MarkReviewed gstack
+#>
+[CmdletBinding()]
+param(
+    [string]$Root = (Join-Path $HOME "Dev Projects/upstream-skills"),
+    [string]$Manifest = "",
+    # With -File, arrays arrive as one string: separate dirs with the path separator (; on Windows).
+    [string[]]$SkillDirs = @((Join-Path $HOME ".claude/skills"), (Join-Path (Join-Path $HOME ".gemini") "config/skills")),
+    [switch]$DryRun,
+    # Clone names, comma-separated.
+    [string[]]$Only = @(),
+    [string[]]$MarkReviewed = @()
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$Kinds = @("copy", "cli", "review", "reference")
+$MaxListed = 40
+
+function Split-List([string[]]$Values, [string]$Separator) {
+    return @($Values | ForEach-Object { $_ -split [regex]::Escape($Separator) } |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Stop-Sync([string]$Message) {
+    Write-Host "ERROR: $Message"
+    exit 1
+}
+
+# Native git under Stop would turn a stderr line into a crash on 5.1; capture it as text instead.
+function Invoke-Git([string]$Repo, [string[]]$GitArgs) {
+    $ErrorActionPreference = "Continue"
+    $lines = @(& git -C $Repo @GitArgs 2>&1 | ForEach-Object { "$_" })
+    return [PSCustomObject]@{ Ok = ($LASTEXITCODE -eq 0); Lines = $lines }
+}
+
+function Get-Field($Entry, [string]$Name) {
+    $p = $Entry.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+function Set-Field($Entry, [string]$Name, $Value) {
+    $Entry | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+}
+
+function Test-Commit([string]$Repo, [string]$Sha) {
+    if (-not $Sha) { return $false }
+    return (Invoke-Git $Repo @("cat-file", "-e", "$Sha^{commit}")).Ok
+}
+
+function Get-ShortSha([string]$Sha) {
+    if ($Sha.Length -gt 8) { return $Sha.Substring(0, 8) }
+    return $Sha
+}
+
+# Lines beyond $MaxListed are summarised, so one huge upstream change cannot flood the report.
+function Limit-Lines([string[]]$Lines, [string]$Indent) {
+    $out = @($Lines | Select-Object -First $MaxListed | ForEach-Object { "$Indent$_" })
+    if ($Lines.Count -gt $MaxListed) { $out += "$Indent... and $($Lines.Count - $MaxListed) more" }
+    return $out
+}
+
+# Commits and files changed between two commits, limited to $Paths (whole repo when empty).
+function Get-UpstreamChange([string]$Repo, [string]$From, [string]$To, [string[]]$Paths) {
+    $logArgs = @("log", "--format=%h %cs %s", "$From..$To", "--") + $Paths
+    $diffArgs = @("diff", "--name-status", $From, $To, "--") + $Paths
+    return [PSCustomObject]@{
+        Commits = (Invoke-Git $Repo $logArgs).Lines
+        Files   = (Invoke-Git $Repo $diffArgs).Lines
+    }
+}
+
+# Folder names directly under $Dir at commit $Ref, or none when it does not exist there.
+function Get-ChildFolder([string]$Repo, [string]$Ref, [string]$Dir) {
+    $r = Invoke-Git $Repo @("ls-tree", "-d", "--name-only", "${Ref}:$Dir")
+    if (-not $r.Ok) { return @() }
+    return $r.Lines
+}
+
+# Skill folders (repo-relative) named by the manifest's patterns at $Ref; "dir/*" means every child folder.
+function Resolve-SkillFolder([string]$Repo, [string]$Ref, [string[]]$Patterns) {
+    $found = New-Object System.Collections.Generic.List[string]
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $Patterns) {
+        if ($p.EndsWith("/*")) {
+            $dir = $p.Substring(0, $p.Length - 2)
+            foreach ($n in (Get-ChildFolder $Repo $Ref $dir)) { $found.Add("$dir/$n") }
+        } elseif ((Invoke-Git $Repo @("cat-file", "-e", "${Ref}:$p")).Ok) {
+            $found.Add($p)
+        } else {
+            $missing.Add($p)
+        }
+    }
+    return [PSCustomObject]@{ Found = $found.ToArray(); Missing = $missing.ToArray() }
+}
+
+function Get-HostExe {
+    if ($PSVersionTable.PSEdition -eq "Desktop") { return Join-Path $PSHOME "powershell.exe" }
+    # Not the process path: a dotnet-tool pwsh reports dotnet.exe, which cannot run -Command.
+    return (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
+}
+
+# Copies one skill folder into each skill dir, then checks every source file arrived with the same hash.
+# Files in an installed copy that upstream no longer has are listed, never deleted.
+function Copy-SkillFolder([string]$Source, [string[]]$Dirs) {
+    $problems = New-Object System.Collections.Generic.List[string]
+    $leaf = Split-Path $Source -Leaf
+    $srcFiles = @(Get-ChildItem -LiteralPath $Source -Recurse -File)
+    $srcRel = @{}
+    foreach ($f in $srcFiles) { $srcRel[$f.FullName.Substring($Source.Length).TrimStart('\', '/')] = $f.FullName }
+    foreach ($d in $Dirs) {
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        Copy-Item -LiteralPath $Source -Destination $d -Recurse -Force
+        $dest = Join-Path $d $leaf
+        foreach ($rel in $srcRel.Keys) {
+            $target = Join-Path $dest $rel
+            if (-not (Test-Path -LiteralPath $target) -or
+                (Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $srcRel[$rel]).Hash) {
+                $problems.Add("hash mismatch after copy: $target")
+            }
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $dest -Recurse -File)) {
+            $rel = $f.FullName.Substring($dest.Length).TrimStart('\', '/')
+            if (-not $srcRel.ContainsKey($rel)) { $problems.Add("not upstream any more, left in place: $($f.FullName)") }
+        }
+    }
+    return $problems.ToArray()
+}
+
+# --- Load and validate the manifest -------------------------------------------------------------
+$SkillDirs = @(Split-List $SkillDirs ([System.IO.Path]::PathSeparator))
+$Only = @(Split-List $Only ",")
+$MarkReviewed = @(Split-List $MarkReviewed ",")
+if (-not $Manifest) { $Manifest = Join-Path $Root "sync-manifest.json" }
+if (-not (Test-Path -LiteralPath $Manifest)) { Stop-Sync "Manifest not found: $Manifest" }
+try {
+    $data = [System.IO.File]::ReadAllText($Manifest) | ConvertFrom-Json
+} catch {
+    Stop-Sync "Manifest is not valid JSON: $Manifest ($($_.Exception.Message))"
+}
+$clones = @(Get-Field $data "clones")
+if ($clones.Count -eq 0 -or $null -eq $clones[0]) { Stop-Sync "Manifest has no 'clones' list: $Manifest" }
+
+foreach ($c in $clones) {
+    $name = Get-Field $c "name"
+    $kind = Get-Field $c "kind"
+    if (-not $name) { Stop-Sync "A manifest entry has no name." }
+    if ($Kinds -notcontains $kind) {
+        Stop-Sync "Clone '$name': unknown kind '$kind' (expected $($Kinds -join ', '))."
+    }
+    if ($kind -eq "copy" -and @(Get-Field $c "skills").Count -eq 0) { Stop-Sync "Clone '$name': kind copy needs a 'skills' list." }
+    if ($kind -eq "cli" -and @(Get-Field $c "commands").Count -eq 0) { Stop-Sync "Clone '$name': kind cli needs a 'commands' list." }
+    $path = Join-Path $Root $name
+    if (-not (Test-Path -LiteralPath (Join-Path $path ".git"))) { Stop-Sync "Clone '$name' not found at $path (no .git folder)." }
+}
+$byName = @{}
+foreach ($c in $clones) { $byName[$c.name] = $c }
+foreach ($n in $Only + $MarkReviewed) {
+    if (-not $byName.ContainsKey($n)) { Stop-Sync "'$n' is not in the manifest." }
+}
+
+function Save-Manifest {
+    [System.IO.File]::WriteAllText($Manifest, ($data | ConvertTo-Json -Depth 6) + "`n")
+}
+
+# --- -MarkReviewed: record that the human has reviewed a clone up to its HEAD ----------------------
+if ($MarkReviewed.Count -gt 0) {
+    foreach ($n in $MarkReviewed) {
+        $c = $byName[$n]
+        if ($c.kind -ne "review") { Stop-Sync "'$n' is kind $($c.kind); only review clones have reviewedAt." }
+        $head = Invoke-Git (Join-Path $Root $n) @("rev-parse", "HEAD")
+        if (-not $head.Ok) { Stop-Sync "Could not read HEAD of '$n': $($head.Lines -join ' ')" }
+        Set-Field $c "reviewedAt" $head.Lines[0]
+        Write-Host "reviewedAt for $n set to $(Get-ShortSha $head.Lines[0])"
+    }
+    Save-Manifest
+    exit 0
+}
+
+# --- Sync each clone ------------------------------------------------------------------------------
+$rows = New-Object System.Collections.Generic.List[string]
+$installed = New-Object System.Collections.Generic.List[string]
+$cliOut = New-Object System.Collections.Generic.List[string]
+$review = New-Object System.Collections.Generic.List[string]
+$attention = New-Object System.Collections.Generic.List[string]
+$failed = $false
+$selected = @($clones | Where-Object { $Only.Count -eq 0 -or $Only -contains $_.name })
+
+foreach ($c in $selected) {
+    $name = $c.name
+    $kind = $c.kind
+    $repo = Join-Path $Root $name
+    $state = ""
+    $detail = ""
+    $blocked = $true
+    $ok = $true
+
+    $dirty = Invoke-Git $repo @("status", "--porcelain")
+    $fetch = $null
+    if ($dirty.Lines.Count -gt 0) {
+        $state = "blocked: dirty"
+        $detail = "$($dirty.Lines.Count) changed files; left alone"
+    } else {
+        $fetch = Invoke-Git $repo @("-c", "core.symlinks=false", "fetch", "--quiet", "origin")
+    }
+    if ($fetch -and -not $fetch.Ok) {
+        $state = "blocked: fetch failed"
+        $detail = ($fetch.Lines | Select-Object -First 1)
+    } elseif ($fetch) {
+        $up = Invoke-Git $repo @("rev-parse", "@{u}")
+        if (-not $up.Ok) {
+            $state = "blocked: no upstream branch"
+            $detail = "left alone"
+        } else {
+            $counts = (Invoke-Git $repo @("rev-list", "--left-right", "--count", "HEAD...@{u}")).Lines[0] -split '\s+'
+            $ahead = [int]$counts[0]
+            $behind = [int]$counts[1]
+            if ($ahead -gt 0 -and $behind -gt 0) {
+                $state = "blocked: diverged"
+                $detail = "$ahead ahead, $behind behind; upstream may have rewritten history; left alone"
+            } elseif ($ahead -gt 0) {
+                $state = "blocked: ahead"
+                $detail = "$ahead local commits not upstream; left alone"
+            } elseif ($behind -gt 0) {
+                $blocked = $false
+                $state = "behind $behind"
+                $detail = "would fast-forward"
+                if (-not $DryRun) {
+                    $pull = Invoke-Git $repo @("-c", "core.symlinks=false", "merge", "--ff-only", "--quiet", "@{u}")
+                    if ($pull.Ok) {
+                        $detail = "fast-forwarded"
+                    } else {
+                        $blocked = $true
+                        $failed = $true
+                        $detail = "fast-forward failed: $($pull.Lines | Select-Object -First 1)"
+                    }
+                }
+            } else {
+                $blocked = $false
+                $state = "up to date"
+            }
+        }
+    }
+    $rows.Add("| $name | $kind | $state | $detail |")
+    if ($blocked) {
+        $attention.Add("$name ($state): $detail")
+        continue
+    }
+
+    # In a dry run the clone has not moved, so compare against the fetched upstream instead of HEAD.
+    $toRef = if ($DryRun) { "@{u}" } else { "HEAD" }
+    $to = (Invoke-Git $repo @("rev-parse", $toRef)).Lines[0]
+    $syncedAt = [string](Get-Field $c "syncedAt")
+    $fromOk = Test-Commit $repo $syncedAt
+
+    switch ($kind) {
+        "copy" {
+            $patterns = @(Get-Field $c "skills")
+            $skills = Resolve-SkillFolder $repo $to $patterns
+            foreach ($m in $skills.Missing) { $attention.Add("${name}: manifest lists '$m' but upstream has no such folder") }
+            if ($fromOk) {
+                foreach ($p in $patterns | Where-Object { $_.EndsWith("/*") }) {
+                    $dir = $p.Substring(0, $p.Length - 2)
+                    $now = @(Get-ChildFolder $repo $to $dir)
+                    foreach ($gone in (Get-ChildFolder $repo $syncedAt $dir) | Where-Object { $now -notcontains $_ }) {
+                        $where = @($SkillDirs | Where-Object { Test-Path -LiteralPath (Join-Path $_ $gone) })
+                        if ($where.Count -gt 0) {
+                            $attention.Add("${name}: removed upstream, still installed: $gone (in $($where -join ', ')); delete by hand if intended")
+                        }
+                    }
+                }
+                $bases = @($patterns | ForEach-Object { $_ -replace '/\*$', '' })
+                $change = Get-UpstreamChange $repo $syncedAt $to $bases
+                if ($change.Files.Count -gt 0) {
+                    $installed.Add("- ${name}: $($change.Files.Count) files changed upstream in the copied skills since $(Get-ShortSha $syncedAt)")
+                    foreach ($l in (Limit-Lines $change.Files "    ")) { $installed.Add($l) }
+                }
+            }
+            if ($DryRun) {
+                $installed.Add("- ${name}: would copy $($skills.Found.Count) skill folders into $($SkillDirs.Count) skill dirs")
+            } else {
+                $problems = @()
+                foreach ($s in $skills.Found) { $problems += @(Copy-SkillFolder (Join-Path $repo $s) $SkillDirs) }
+                $mismatch = @($problems | Where-Object { $_ -like "hash mismatch*" })
+                if ($mismatch.Count -gt 0) { $failed = $true; $ok = $false }
+                foreach ($p in $problems) { $attention.Add("${name}: $p") }
+                $installed.Add("- ${name}: copied $($skills.Found.Count) skill folders into $($SkillDirs.Count) skill dirs; " +
+                    $(if ($mismatch.Count -eq 0) { "every file hash matches" } else { "$($mismatch.Count) HASH MISMATCHES" }))
+            }
+        }
+        "cli" {
+            foreach ($cmd in @(Get-Field $c "commands")) {
+                if ($DryRun) {
+                    $cliOut.Add("- ${name}: would run: $cmd")
+                    continue
+                }
+                $ErrorActionPreference = "Continue"
+                $out = @(& (Get-HostExe) -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { "$_" })
+                $code = $LASTEXITCODE
+                $ErrorActionPreference = "Stop"
+                if ($code -eq 0) {
+                    $cliOut.Add("- ${name}: ok: $cmd")
+                } else {
+                    $failed = $true
+                    $ok = $false
+                    $cliOut.Add("- ${name}: FAILED (exit $code): $cmd")
+                    foreach ($l in ($out | Select-Object -Last 5)) { $cliOut.Add("    $l") }
+                    $attention.Add("${name}: command failed: $cmd")
+                    break
+                }
+            }
+        }
+        "review" {
+            $reviewedAt = [string](Get-Field $c "reviewedAt")
+            $notes = [string](Get-Field $c "notes")
+            $watch = @(Get-Field $c "watch" | Where-Object { $_ })
+            $review.Add("### $name")
+            if ($notes) { $review.Add($notes) }
+            if ($watch.Count -gt 0) { $review.Add("Watched: $($watch -join ', ')") }
+            if (-not (Test-Commit $repo $reviewedAt)) {
+                $review.Add("reviewedAt '$reviewedAt' is not in this clone's history (upstream may have rewritten it). " +
+                    "Look at the recent log by hand, then run -MarkReviewed $name.")
+                $attention.Add("${name}: reviewedAt not in history")
+            } else {
+                $change = Get-UpstreamChange $repo $reviewedAt $to $watch
+                if ($change.Commits.Count -eq 0) {
+                    $review.Add("Nothing new since the last review ($(Get-ShortSha $reviewedAt)).")
+                } else {
+                    $review.Add("$($change.Commits.Count) upstream commits since the last review ($(Get-ShortSha $reviewedAt) -> $(Get-ShortSha $to)):")
+                    foreach ($l in (Limit-Lines $change.Commits "- ")) { $review.Add($l) }
+                    $review.Add("Files:")
+                    foreach ($l in (Limit-Lines $change.Files "- ")) { $review.Add($l) }
+                }
+            }
+            $review.Add("")
+        }
+        "reference" { }
+    }
+
+    if (-not $DryRun -and $ok) { Set-Field $c "syncedAt" $to }
+}
+
+if ($Only.Count -eq 0) {
+    foreach ($d in @(Get-ChildItem -LiteralPath $Root -Directory)) {
+        if ((Test-Path -LiteralPath (Join-Path $d.FullName ".git")) -and -not $byName.ContainsKey($d.Name)) {
+            $attention.Add("$($d.Name): a clone on disk that is not in the manifest")
+        }
+    }
+}
+
+# --- Report ---------------------------------------------------------------------------------------
+$mode = if ($DryRun) { "dry run, nothing changed" } else { "applied" }
+$report = New-Object System.Collections.Generic.List[string]
+$report.Add("# Upstream sync report ($mode) $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+$report.Add("")
+$report.Add("## Clones")
+$report.Add("| clone | kind | state | detail |")
+$report.Add("| --- | --- | --- | --- |")
+foreach ($r in $rows) { $report.Add($r) }
+foreach ($section in @(
+        @("Installed copies", $installed),
+        @("CLI updates", $cliOut),
+        @("For your review (nothing applied)", $review),
+        @("Needs attention", @($attention | ForEach-Object { "- $_" })))) {
+    if (@($section[1]).Count -gt 0) {
+        $report.Add("")
+        $report.Add("## $($section[0])")
+        foreach ($l in $section[1]) { $report.Add($l) }
+    }
+}
+$text = $report -join "`n"
+Write-Host $text
+
+if (-not $DryRun) {
+    Save-Manifest
+    $reportDir = Join-Path $Root "sync-reports"
+    New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+    $reportFile = Join-Path $reportDir "$(Get-Date -Format 'yyyy-MM-dd-HHmm').md"
+    [System.IO.File]::WriteAllText($reportFile, $text + "`n")
+    Write-Host ""
+    Write-Host "Report saved: $reportFile"
+}
+
+if ($failed) { exit 1 }
+exit 0

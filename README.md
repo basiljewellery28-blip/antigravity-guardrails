@@ -37,7 +37,7 @@ Agents often generate vulnerable patterns (SQL injection, unsafe innerHTML, unva
 
 ---
 
-## 📦 Complete Catalog (32 Production Skills)
+## 📦 Complete Catalog (33 Production Skills)
 
 ### 🧠 Software Architecture, Simplicity & Hygiene (Core)
 | Skill | Category | Verification Runner | Standards & Guarantees Enforced |
@@ -48,6 +48,7 @@ Agents often generate vulnerable patterns (SQL injection, unsafe innerHTML, unva
 | **`deslop-codebase`** | Anti-Boilerplate & Slop | `verify_codebase_slop.ps1` | Zero empty catches, zero placeholder stubs, removal of trivial wrappers. |
 | **`runaway-stopper`** | Circuit Breaker & Safety | `check_circuit_breaker.ps1` | Detects and halts runaway subagent loops, oversized logs, and process leakage. |
 | **`token-compressor`** | High-Density Communication | Markdown Invariant | Answer first, zero conversational fluff, maximum signal density. |
+| **`sync-upstream`** | Upstream Skill Sync (user-invoked) | `sync-upstream.ps1` | Fast-forward-only pulls of upstream skill clones, hash-verified copies, and a review report for rewritten skills. |
 
 ### ⚡ Polyglot Language Guardians (Core)
 | Skill | Language / Stack | Verification Runner | Guarantees & Invariants |
