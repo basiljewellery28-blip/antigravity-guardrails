@@ -1,6 +1,6 @@
 ---
 name: sync-upstream
-description: Update the upstream skill clones in ~/Dev Projects/upstream-skills and the skills installed from them, then review upstream changes to rewritten skills.
+description: Update the upstream skill clones in ~/Dev Projects/upstream-skills and the skills installed from them, then review upstream changes to rewritten skills. Use when the user asks to sync or update upstream skills.
 disable-model-invocation: true
 ---
 

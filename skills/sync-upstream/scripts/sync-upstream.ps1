@@ -11,7 +11,8 @@
     It never resets, deletes or force-pulls. A dirty, diverged or unfetchable clone is reported and left alone.
     -DryRun fetches and reports, and writes nothing.
     -MarkReviewed <names> only sets reviewedAt to each clone's HEAD, after the human has reviewed it.
-    Exits 1 on a bad manifest, a missing clone folder, a failed pull, a failed command or a hash mismatch.
+    Exits 1 on a bad manifest, a missing clone folder, a failed fetch or pull, a failed command, a skill folder the
+    manifest names but upstream lacks, or a hash mismatch. A dirty, diverged or ahead clone alone still exits 0.
 .EXAMPLE
     .\sync-upstream.ps1 -DryRun
     .\sync-upstream.ps1
@@ -46,20 +47,50 @@ function Stop-Sync([string]$Message) {
 }
 
 # Native git under Stop would turn a stderr line into a crash on 5.1; capture it as text instead.
+# Lines is stdout only, so a git warning on stderr never reads as data.
 function Invoke-Git([string]$Repo, [string[]]$GitArgs) {
     $ErrorActionPreference = "Continue"
-    $lines = @(& git -C $Repo @GitArgs 2>&1 | ForEach-Object { "$_" })
-    return [PSCustomObject]@{ Ok = ($LASTEXITCODE -eq 0); Lines = $lines }
+    $all = @(& git -C $Repo @GitArgs 2>&1)
+    $code = $LASTEXITCODE
+    $isErr = { $_ -is [System.Management.Automation.ErrorRecord] }
+    return [PSCustomObject]@{
+        Ok     = ($code -eq 0)
+        Lines  = @($all | Where-Object { -not (& $isErr) } | ForEach-Object { "$_" })
+        Errors = @($all | Where-Object $isErr | ForEach-Object { "$_" })
+    }
 }
 
-function Get-Field($Entry, [string]$Name) {
+# For git calls that must work: stops the run with git's own message instead of reading a failure as data.
+function Get-GitLine([string]$Repo, [string[]]$GitArgs) {
+    $r = Invoke-Git $Repo $GitArgs
+    if (-not $r.Ok) { Stop-Sync "git $($GitArgs -join ' ') failed in ${Repo}: $($r.Errors -join ' ')" }
+    return $r.Lines
+}
+
+function Get-Field([psobject]$Entry, [string]$Name) {
     $p = $Entry.PSObject.Properties[$Name]
     if ($p) { return $p.Value }
     return $null
 }
 
-function Set-Field($Entry, [string]$Name, $Value) {
+# A manifest list with empty and missing values dropped: @($null) would otherwise count as one item.
+function Get-ListField([psobject]$Entry, [string]$Name) {
+    return @(@(Get-Field $Entry $Name) | Where-Object { $_ })
+}
+
+function Set-Field([psobject]$Entry, [string]$Name, [object]$Value) {
     $Entry | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+}
+
+# The one place that reads the "dir/*" pattern: returns dir for "dir/*", or "" for a plain folder path.
+function Get-PatternBase([string]$Pattern) {
+    if ($Pattern.EndsWith("/*")) { return $Pattern.Substring(0, $Pattern.Length - 2) }
+    return ""
+}
+
+# Relative paths are resolved against the PowerShell location, as the caller typed them.
+function Resolve-FullPath([string]$Path) {
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
 function Test-Commit([string]$Repo, [string]$Sha) {
@@ -84,8 +115,8 @@ function Get-UpstreamChange([string]$Repo, [string]$From, [string]$To, [string[]
     $logArgs = @("log", "--format=%h %cs %s", "$From..$To", "--") + $Paths
     $diffArgs = @("diff", "--name-status", $From, $To, "--") + $Paths
     return [PSCustomObject]@{
-        Commits = (Invoke-Git $Repo $logArgs).Lines
-        Files   = (Invoke-Git $Repo $diffArgs).Lines
+        Commits = @(Get-GitLine $Repo $logArgs)
+        Files   = @(Get-GitLine $Repo $diffArgs)
     }
 }
 
@@ -101,8 +132,8 @@ function Resolve-SkillFolder([string]$Repo, [string]$Ref, [string[]]$Patterns) {
     $found = New-Object System.Collections.Generic.List[string]
     $missing = New-Object System.Collections.Generic.List[string]
     foreach ($p in $Patterns) {
-        if ($p.EndsWith("/*")) {
-            $dir = $p.Substring(0, $p.Length - 2)
+        $dir = Get-PatternBase $p
+        if ($dir) {
             foreach ($n in (Get-ChildFolder $Repo $Ref $dir)) { $found.Add("$dir/$n") }
         } elseif ((Invoke-Git $Repo @("cat-file", "-e", "${Ref}:$p")).Ok) {
             $found.Add($p)
@@ -123,6 +154,8 @@ function Get-HostExe {
 # Files in an installed copy that upstream no longer has are listed, never deleted.
 function Copy-SkillFolder([string]$Source, [string[]]$Dirs) {
     $problems = New-Object System.Collections.Generic.List[string]
+    # The exact form Get-ChildItem reports, so the relative paths below cut at the right place.
+    $Source = (Get-Item -LiteralPath $Source).FullName.TrimEnd('\', '/')
     $leaf = Split-Path $Source -Leaf
     $srcFiles = @(Get-ChildItem -LiteralPath $Source -Recurse -File)
     $srcRel = @{}
@@ -150,7 +183,13 @@ function Copy-SkillFolder([string]$Source, [string[]]$Dirs) {
 $SkillDirs = @(Split-List $SkillDirs ([System.IO.Path]::PathSeparator))
 $Only = @(Split-List $Only ",")
 $MarkReviewed = @(Split-List $MarkReviewed ",")
+if ($MarkReviewed.Count -gt 0 -and $DryRun) {
+    Stop-Sync "-MarkReviewed and -DryRun cannot be combined: -MarkReviewed only writes the manifest."
+}
+$Root = Resolve-FullPath $Root
+$SkillDirs = @($SkillDirs | ForEach-Object { Resolve-FullPath $_ })
 if (-not $Manifest) { $Manifest = Join-Path $Root "sync-manifest.json" }
+$Manifest = Resolve-FullPath $Manifest
 if (-not (Test-Path -LiteralPath $Manifest)) { Stop-Sync "Manifest not found: $Manifest" }
 try {
     $data = [System.IO.File]::ReadAllText($Manifest) | ConvertFrom-Json
@@ -167,8 +206,14 @@ foreach ($c in $clones) {
     if ($Kinds -notcontains $kind) {
         Stop-Sync "Clone '$name': unknown kind '$kind' (expected $($Kinds -join ', '))."
     }
-    if ($kind -eq "copy" -and @(Get-Field $c "skills").Count -eq 0) { Stop-Sync "Clone '$name': kind copy needs a 'skills' list." }
-    if ($kind -eq "cli" -and @(Get-Field $c "commands").Count -eq 0) { Stop-Sync "Clone '$name': kind cli needs a 'commands' list." }
+    if ($null -eq $c.PSObject.Properties["syncedAt"]) {
+        Stop-Sync "Clone '$name': needs 'syncedAt' (the commit last synced, or an empty string)."
+    }
+    if ($kind -eq "review" -and $null -eq $c.PSObject.Properties["reviewedAt"]) {
+        Stop-Sync "Clone '$name': kind review needs 'reviewedAt' (the commit last reviewed)."
+    }
+    if ($kind -eq "copy" -and @(Get-ListField $c "skills").Count -eq 0) { Stop-Sync "Clone '$name': kind copy needs a 'skills' list." }
+    if ($kind -eq "cli" -and @(Get-ListField $c "commands").Count -eq 0) { Stop-Sync "Clone '$name': kind cli needs a 'commands' list." }
     $path = Join-Path $Root $name
     if (-not (Test-Path -LiteralPath (Join-Path $path ".git"))) { Stop-Sync "Clone '$name' not found at $path (no .git folder)." }
 }
@@ -187,10 +232,9 @@ if ($MarkReviewed.Count -gt 0) {
     foreach ($n in $MarkReviewed) {
         $c = $byName[$n]
         if ($c.kind -ne "review") { Stop-Sync "'$n' is kind $($c.kind); only review clones have reviewedAt." }
-        $head = Invoke-Git (Join-Path $Root $n) @("rev-parse", "HEAD")
-        if (-not $head.Ok) { Stop-Sync "Could not read HEAD of '$n': $($head.Lines -join ' ')" }
-        Set-Field $c "reviewedAt" $head.Lines[0]
-        Write-Host "reviewedAt for $n set to $(Get-ShortSha $head.Lines[0])"
+        $head = @(Get-GitLine (Join-Path $Root $n) @("rev-parse", "HEAD"))[0]
+        Set-Field $c "reviewedAt" $head
+        Write-Host "reviewedAt for $n set to $(Get-ShortSha $head)"
     }
     Save-Manifest
     exit 0
@@ -214,24 +258,25 @@ foreach ($c in $selected) {
     $blocked = $true
     $ok = $true
 
-    $dirty = Invoke-Git $repo @("status", "--porcelain")
+    $dirty = @(Get-GitLine $repo @("status", "--porcelain"))
     $fetch = $null
-    if ($dirty.Lines.Count -gt 0) {
+    if ($dirty.Count -gt 0) {
         $state = "blocked: dirty"
-        $detail = "$($dirty.Lines.Count) changed files; left alone"
+        $detail = "$($dirty.Count) changed files; left alone"
     } else {
         $fetch = Invoke-Git $repo @("-c", "core.symlinks=false", "fetch", "--quiet", "origin")
     }
     if ($fetch -and -not $fetch.Ok) {
         $state = "blocked: fetch failed"
-        $detail = ($fetch.Lines | Select-Object -First 1)
+        $detail = "$($fetch.Errors | Select-Object -First 1)"
+        $failed = $true
     } elseif ($fetch) {
         $up = Invoke-Git $repo @("rev-parse", "@{u}")
         if (-not $up.Ok) {
             $state = "blocked: no upstream branch"
             $detail = "left alone"
         } else {
-            $counts = (Invoke-Git $repo @("rev-list", "--left-right", "--count", "HEAD...@{u}")).Lines[0] -split '\s+'
+            $counts = @(Get-GitLine $repo @("rev-list", "--left-right", "--count", "HEAD...@{u}"))[0] -split '\s+'
             $ahead = [int]$counts[0]
             $behind = [int]$counts[1]
             if ($ahead -gt 0 -and $behind -gt 0) {
@@ -251,7 +296,7 @@ foreach ($c in $selected) {
                     } else {
                         $blocked = $true
                         $failed = $true
-                        $detail = "fast-forward failed: $($pull.Lines | Select-Object -First 1)"
+                        $detail = "fast-forward failed: $($pull.Errors | Select-Object -First 1)"
                     }
                 }
             } else {
@@ -268,18 +313,21 @@ foreach ($c in $selected) {
 
     # In a dry run the clone has not moved, so compare against the fetched upstream instead of HEAD.
     $toRef = if ($DryRun) { "@{u}" } else { "HEAD" }
-    $to = (Invoke-Git $repo @("rev-parse", $toRef)).Lines[0]
+    $to = @(Get-GitLine $repo @("rev-parse", $toRef))[0]
     $syncedAt = [string](Get-Field $c "syncedAt")
     $fromOk = Test-Commit $repo $syncedAt
 
     switch ($kind) {
         "copy" {
-            $patterns = @(Get-Field $c "skills")
+            $patterns = @(Get-ListField $c "skills")
             $skills = Resolve-SkillFolder $repo $to $patterns
-            foreach ($m in $skills.Missing) { $attention.Add("${name}: manifest lists '$m' but upstream has no such folder") }
+            foreach ($m in $skills.Missing) {
+                $attention.Add("${name}: manifest lists '$m' but upstream has no such folder; fix the manifest")
+                $failed = $true
+                $ok = $false
+            }
             if ($fromOk) {
-                foreach ($p in $patterns | Where-Object { $_.EndsWith("/*") }) {
-                    $dir = $p.Substring(0, $p.Length - 2)
+                foreach ($dir in @($patterns | ForEach-Object { Get-PatternBase $_ } | Where-Object { $_ })) {
                     $now = @(Get-ChildFolder $repo $to $dir)
                     foreach ($gone in (Get-ChildFolder $repo $syncedAt $dir) | Where-Object { $now -notcontains $_ }) {
                         $where = @($SkillDirs | Where-Object { Test-Path -LiteralPath (Join-Path $_ $gone) })
@@ -288,7 +336,7 @@ foreach ($c in $selected) {
                         }
                     }
                 }
-                $bases = @($patterns | ForEach-Object { $_ -replace '/\*$', '' })
+                $bases = @($patterns | ForEach-Object { $b = Get-PatternBase $_; if ($b) { $b } else { $_ } })
                 $change = Get-UpstreamChange $repo $syncedAt $to $bases
                 if ($change.Files.Count -gt 0) {
                     $installed.Add("- ${name}: $($change.Files.Count) files changed upstream in the copied skills since $(Get-ShortSha $syncedAt)")
@@ -308,13 +356,15 @@ foreach ($c in $selected) {
             }
         }
         "cli" {
-            foreach ($cmd in @(Get-Field $c "commands")) {
+            foreach ($cmd in @(Get-ListField $c "commands")) {
                 if ($DryRun) {
                     $cliOut.Add("- ${name}: would run: $cmd")
                     continue
                 }
                 $ErrorActionPreference = "Continue"
-                $out = @(& (Get-HostExe) -NoProfile -ExecutionPolicy Bypass -Command $cmd 2>&1 | ForEach-Object { "$_" })
+                # Stop, so a failure in any statement of a multi-statement command sets the exit code.
+                $out = @(& (Get-HostExe) -NoProfile -ExecutionPolicy Bypass -Command "`$ErrorActionPreference = 'Stop'; $cmd" 2>&1 |
+                    ForEach-Object { "$_" })
                 $code = $LASTEXITCODE
                 $ErrorActionPreference = "Stop"
                 if ($code -eq 0) {
@@ -332,7 +382,7 @@ foreach ($c in $selected) {
         "review" {
             $reviewedAt = [string](Get-Field $c "reviewedAt")
             $notes = [string](Get-Field $c "notes")
-            $watch = @(Get-Field $c "watch" | Where-Object { $_ })
+            $watch = @(Get-ListField $c "watch")
             $review.Add("### $name")
             if ($notes) { $review.Add($notes) }
             if ($watch.Count -gt 0) { $review.Add("Watched: $($watch -join ', ')") }

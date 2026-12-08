@@ -390,8 +390,9 @@ try {
     Assert-That "sync dry run leaves the manifest alone" ([System.IO.File]::ReadAllText($manifestPath) -eq $manifestBefore) $r
     Assert-That "sync dry run writes no report file" (-not (Test-Path (Join-Path $root "sync-reports"))) $r
 
-    # Real run.
-    $r = Invoke-Gate $sync $base $syncArgs
+    # Real run, with paths relative to the working directory: copies must still verify.
+    $r = Invoke-Gate $sync $base @("-Root", "upstream-skills",
+        "-SkillDirs", ("claude-skills" + [System.IO.Path]::PathSeparator + "gemini-skills"))
     Assert-That "sync run exits 0" ($r.ExitCode -eq 0) $r
     Assert-That "sync run fast-forwards a clone that is behind" ((Get-Head $alpha) -eq (Get-Head $alphaSeed)) $r
     Assert-That "sync run fast-forwards the review clone" ((Get-Head $beta) -eq (Get-Head $betaSeed)) $r
@@ -424,6 +425,35 @@ try {
     Assert-GateFailure "sync rejects an unknown kind" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) "unknown kind 'bogus'"
     [System.IO.File]::WriteAllText((Join-Path $badRoot "sync-manifest.json"), '{ "clones": [ { "name": "nope", "kind": "reference", "syncedAt": "" } ] }')
     Assert-GateFailure "sync fails on a missing clone folder" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) "nope.*not found"
+    foreach ($case in @(
+            @("copy without skills", '{ "name": "x", "kind": "copy", "syncedAt": "" }', "needs a 'skills' list"),
+            @("review without reviewedAt", '{ "name": "x", "kind": "review", "syncedAt": "" }', "needs 'reviewedAt'"),
+            @("reference entry without syncedAt", '{ "name": "x", "kind": "reference" }', "needs 'syncedAt'"))) {
+        [System.IO.File]::WriteAllText((Join-Path $badRoot "sync-manifest.json"), "{ `"clones`": [ $($case[1]) ] }")
+        Assert-GateFailure "sync rejects a $($case[0])" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) $case[2]
+    }
+    Assert-GateFailure "sync refuses -MarkReviewed with -DryRun" `
+        (Invoke-Gate $sync $base @("-Root", $root, "-MarkReviewed", "beta", "-DryRun")) "cannot be combined"
+
+    # A clone whose remote is gone must fail the run, not pass it.
+    $lostBase = New-Fixture
+    $lostRoot = Join-Path $lostBase "upstream-skills"
+    New-Item -ItemType Directory -Path $lostRoot | Out-Null
+    $null = New-UpstreamClone $lostBase $lostRoot "lost" @{ "skills/s/SKILL.md" = "s`n" }
+    $lost = Join-Path $lostRoot "lost"
+    git -C $lost remote set-url origin (Join-Path $lostBase "no-such-remote.git") | Out-Null
+    $lostManifest = Join-Path $lostRoot "sync-manifest.json"
+    [System.IO.File]::WriteAllText($lostManifest, (@{ clones = @(@{ name = "lost"; kind = "reference"; syncedAt = (Get-Head $lost) }) } | ConvertTo-Json -Depth 5))
+    Assert-GateFailure "sync fails when a fetch fails" (Invoke-Gate $sync $lostBase @("-Root", $lostRoot, "-DryRun")) "fetch failed"
+
+    # A named skill folder missing upstream fails the run and keeps syncedAt.
+    git -C $lost remote set-url origin (Join-Path $lostBase "lost.git") | Out-Null
+    $lostHead = Get-Head $lost
+    [System.IO.File]::WriteAllText($lostManifest, (@{ clones = @(@{ name = "lost"; kind = "copy"; skills = @("skills/s", "skills/gone"); syncedAt = "" }) } | ConvertTo-Json -Depth 5))
+    $r = Invoke-Gate $sync $lostBase @("-Root", $lostRoot, "-SkillDirs", (Join-Path $lostBase "skills-out"))
+    Assert-GateFailure "sync fails when a named skill folder is missing upstream" $r "skills/gone.*no such folder"
+    $lostEntry = @(([System.IO.File]::ReadAllText($lostManifest) | ConvertFrom-Json).clones)[0]
+    Assert-That "sync keeps syncedAt when a named skill folder is missing" ($lostEntry.syncedAt -ne $lostHead) $r
 } finally {
     foreach ($v in $savedGitEnv.Keys) { [Environment]::SetEnvironmentVariable($v, $savedGitEnv[$v]) }
 }
