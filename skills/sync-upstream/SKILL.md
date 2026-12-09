@@ -19,6 +19,9 @@ Each clone in the manifest has a kind:
   since `reviewedAt`. Porting a change is the user's call.
 - **reference**: pull only.
 
+Any clone can also list `projects`: copies of its skills inside other repos. The script compares each copy with
+upstream and reports it current or STALE, and never writes to it.
+
 The script fast-forwards only a clean clone that is behind. A dirty, diverged or ahead clone is **blocked**: it is
 reported and left alone.
 
@@ -57,10 +60,21 @@ reported and left alone.
    Done when every such clone is either marked reviewed or deferred by the user. A deferred clone keeps showing in
    later reports.
 
-5. **Close.**
-   - Give the report path, the list of decisions from step 4, and the hand-deletes from step 3.
+5. **Project copies.** For each line under "Project copies" that is not *current*:
+   - *STALE*: show the user the files it names (*differs*, *not upstream*, *missing*) and the diff against upstream.
+     A copy the user edited on purpose stays. For a whole-repo copy (`from` is `""`), *missing* lists only files
+     upstream added in this run, so name them in your summary.
+   - *not found* or *not a folder*: the project moved or the manifest path is wrong; ask which, then fix the
+     manifest.
+   - *not checked*: its clone is blocked; it is checked once step 2 clears the clone.
+
+   Update a copy only after the user says yes: replace the folder with upstream's in that project, on a short
+   branch, through the project's usual PR flow. Done when each line is current, or the user chose to keep it.
+
+6. **Close.**
+   - Give the report path, the list of decisions from steps 4 and 5, and the hand-deletes from step 3.
    - If `~/.claude/CLAUDE.md` changed, copy it to `upstream-skills/global-CLAUDE.md`.
-   - Remind the user to run `~/Dev Projects/backup-to-e.ps1` once drive F: is plugged in.
+   - Remind the user to run `~/Dev Projects/backup-to-e.ps1` once drive E: is plugged in.
 
 ## Adding or changing a clone
 
@@ -72,6 +86,8 @@ entry:
 - for copy: `skills`, a list of repo-relative folders, where `dir/*` means every child folder;
 - for cli: `commands`;
 - for review: `reviewedAt` (the clone's HEAD), plus optional `watch` paths and `notes` naming where the user's
-  version lives.
+  version lives;
+- for any kind, optional `projects`: a list of `{ "from": <repo-relative skill folder, "" for the repo root>,
+  "to": <the project's copy> }`.
 
 Pick copy only after checking that the installed copies are byte-identical to upstream. An edited copy is review.
