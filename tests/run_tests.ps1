@@ -342,8 +342,11 @@ try {
     $skillDirB = Join-Path $base "gemini-skills"
     $skillDirsArg = $skillDirA + [System.IO.Path]::PathSeparator + $skillDirB
 
+    # A non-ASCII name: git quotes it unless told not to, and a quoted name must still match.
+    $cafe = "caf$([char]0xE9).md"
     $alphaSeed = New-UpstreamClone $base $root "alpha" @{
-        "skills/skill-a/SKILL.md" = "a v1`n"; "skills/skill-b/SKILL.md" = "b v1`n"; "README.md" = "alpha`n" }
+        "skills/skill-a/SKILL.md" = "a v1`n"; "skills/skill-b/SKILL.md" = "b v1`n"; "README.md" = "alpha`n"
+        "skills/skill-a/old.md" = "old`n"; "skills/skill-a/$cafe" = "c`n" }
     $betaSeed = New-UpstreamClone $base $root "beta" @{ "docs/guide.md" = "guide v1`n"; "other.txt" = "x`n" }
     $gammaSeed = New-UpstreamClone $base $root "gamma" @{ "g.txt" = "g`n" }
     $deltaSeed = New-UpstreamClone $base $root "delta" @{ "d.txt" = "d`n" }
@@ -370,10 +373,18 @@ try {
     Write-FixtureFile (Join-Path $proj "current/skill-a/SKILL.md") "a v2`r`n"
     Write-FixtureFile (Join-Path $proj "current/skill-a/ref.md") "ref`n"
     Write-FixtureFile (Join-Path $proj "current/skill-a/crlf.md") "x`ny`n"
+    Write-FixtureFile (Join-Path $proj "current/skill-a/old.md") "old`n"
+    Write-FixtureFile (Join-Path $proj "current/skill-a/$cafe") "c`n"
     Write-FixtureFile (Join-Path $proj "stale/skill-a/SKILL.md") "a v1`n"
     Write-FixtureFile (Join-Path $proj "stale/skill-a/ref.md") "ref`n"
     Write-FixtureFile (Join-Path $proj "stale/skill-a/crlf.md") "x`r`ny`r`n"
+    Write-FixtureFile (Join-Path $proj "stale/skill-a/old.md") "old`n"
+    Write-FixtureFile (Join-Path $proj "stale/skill-a/$cafe") "c`n"
     Write-FixtureFile (Join-Path $proj "lacking/skill-a/SKILL.md") "a v2`n"
+    # File names compare case-sensitively, as on Linux.
+    Write-FixtureFile (Join-Path $proj "cased/skill-a/skill.md") "a v2`n"
+    Write-FixtureFile (Join-Path $proj "file.txt") "not a folder`n"
+    Write-FixtureFile (Join-Path $proj "blocked/delta/d.txt") "d`n"
     # A copy of a whole repo (from the root) that holds only the files it needs.
     Write-FixtureFile (Join-Path $proj "rooted/beta/docs/guide.md") "guide v2`n"
     $projBefore = @(Get-ChildItem $proj -Recurse -File | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" })
@@ -385,12 +396,15 @@ try {
                         [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "current/skill-a") }
                         [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "stale/skill-a") }
                         [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "lacking/skill-a") }
-                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "gone/skill-a") }) }
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "gone/skill-a") }
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "cased/skill-a") }
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "file.txt") }) }
         [ordered]@{ name = "beta"; kind = "review"; watch = @("docs"); notes = "rewritten in guardrails"
                     syncedAt = $old.beta; reviewedAt = $old.beta
                     projects = @([ordered]@{ from = ""; to = (Join-Path $proj "rooted/beta") }) }
         [ordered]@{ name = "gamma"; kind = "reference"; syncedAt = $old.gamma }
-        [ordered]@{ name = "delta"; kind = "reference"; syncedAt = $old.delta }
+        [ordered]@{ name = "delta"; kind = "reference"; syncedAt = $old.delta
+                    projects = @([ordered]@{ from = ""; to = (Join-Path $proj "blocked/delta") }) }
     ) }
     [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5))
     $manifestBefore = [System.IO.File]::ReadAllText($manifestPath)
@@ -413,7 +427,13 @@ try {
     Assert-That "sync reports a project copy that matches upstream as current" ($r.Output -match "current[\\/]skill-a: current") $r
     Assert-That "sync ignores line endings when comparing a project copy" ($r.Output -notmatch "current[\\/]skill-a: STALE") $r
     Assert-That "sync lists the differing file of a stale project copy" ($r.Output -match "stale[\\/]skill-a: STALE.*SKILL\.md") $r
-    Assert-That "sync lists a file upstream added that a project copy lacks" ($r.Output -match "lacking[\\/]skill-a: STALE.*added upstream.*ref\.md") $r
+    Assert-That "sync lists a file upstream added that a project copy lacks" ($r.Output -match "lacking[\\/]skill-a: STALE.*missing:.*ref\.md") $r
+    Assert-That "sync lists a file a skill-folder copy never had" ($r.Output -match "lacking[\\/]skill-a: STALE.*missing:.*old\.md") $r
+    Assert-That "sync matches a non-ASCII file name" ($r.Output -notmatch "(current|stale)[\\/]skill-a: STALE.*caf") $r
+    Assert-That "sync compares file names case-sensitively" ($r.Output -match "cased[\\/]skill-a: STALE.*not upstream: skill\.md") $r
+    Assert-That "sync reports a project path that is a file" ($r.Output -match "file\.txt: not a folder") $r
+    Assert-That "sync lists a blocked clone's project copies as not checked" ($r.Output -match "blocked[\\/]delta: not checked") $r
+    Assert-That "sync puts a missing project copy under Needs attention" ($r.Output -match "(?s)## Needs attention.*gone[\\/]skill-a") $r
     Assert-That "sync reports a project copy that is not found" ($r.Output -match "gone[\\/]skill-a: not found") $r
     Assert-That "sync compares a whole-repo copy only on the files it holds" ($r.Output -match "rooted[\\/]beta: current") $r
 
@@ -459,6 +479,8 @@ try {
             @("copy without skills", '{ "name": "x", "kind": "copy", "syncedAt": "" }', "needs a 'skills' list"),
             @("review without reviewedAt", '{ "name": "x", "kind": "review", "syncedAt": "" }', "needs 'reviewedAt'"),
             @("reference entry without syncedAt", '{ "name": "x", "kind": "reference" }', "needs 'syncedAt'"),
+            @("project copy with a null from", '{ "name": "x", "kind": "reference", "syncedAt": "", "projects": [ { "from": null, "to": "t" } ] }', "needs 'from' and 'to'"),
+            @("project copy with a trailing slash in from", '{ "name": "x", "kind": "reference", "syncedAt": "", "projects": [ { "from": "s/", "to": "t" } ] }', "repo-relative folder"),
             @("project copy without a destination", '{ "name": "x", "kind": "reference", "syncedAt": "", "projects": [ { "from": "s" } ] }', "needs 'from' and 'to'"))) {
         [System.IO.File]::WriteAllText((Join-Path $badRoot "sync-manifest.json"), "{ `"clones`": [ $($case[1]) ] }")
         Assert-GateFailure "sync rejects a $($case[0])" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) $case[2]
@@ -485,6 +507,12 @@ try {
     Assert-GateFailure "sync fails when a named skill folder is missing upstream" $r "skills/gone.*no such folder"
     $lostEntry = @(([System.IO.File]::ReadAllText($lostManifest) | ConvertFrom-Json).clones)[0]
     Assert-That "sync keeps syncedAt when a named skill folder is missing" ($lostEntry.syncedAt -ne $lostHead) $r
+
+    # A project copy whose upstream folder does not exist is a manifest error: the run fails.
+    New-Item -ItemType Directory -Force -Path (Join-Path $lostBase "copy") | Out-Null
+    [System.IO.File]::WriteAllText($lostManifest, (@{ clones = @(@{ name = "lost"; kind = "reference"; syncedAt = ""
+        projects = @(@{ from = "skills/none"; to = (Join-Path $lostBase "copy") }) }) } | ConvertTo-Json -Depth 5))
+    Assert-GateFailure "sync fails when a project copy's upstream folder is missing" (Invoke-Gate $sync $lostBase @("-Root", $lostRoot, "-DryRun")) "upstream has no folder 'skills/none'"
 } finally {
     foreach ($v in $savedGitEnv.Keys) { [Environment]::SetEnvironmentVariable($v, $savedGitEnv[$v]) }
 }

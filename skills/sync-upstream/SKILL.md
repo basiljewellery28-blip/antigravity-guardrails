@@ -60,12 +60,16 @@ reported and left alone.
    Done when every such clone is either marked reviewed or deferred by the user. A deferred clone keeps showing in
    later reports.
 
-5. **Project copies.** For each STALE line under "Project copies":
-   - *differs* or *not upstream*: show the user the diff against upstream. A copy the user edited on purpose stays.
-   - *added upstream, not in copy*: shown only in the run that pulled the file, so name it in your summary.
+5. **Project copies.** For each line under "Project copies" that is not *current*:
+   - *STALE*: show the user the files it names (*differs*, *not upstream*, *missing*) and the diff against upstream.
+     A copy the user edited on purpose stays. For a whole-repo copy (`from` is `""`), *missing* lists only files
+     upstream added in this run, so name them in your summary.
+   - *not found* or *not a folder*: the project moved or the manifest path is wrong; ask which, then fix the
+     manifest.
+   - *not checked*: its clone is blocked; it is checked once step 2 clears the clone.
 
    Update a copy only after the user says yes: replace the folder with upstream's in that project, on a short
-   branch, through the project's usual PR flow. Done when each STALE copy is updated or kept by the user's choice.
+   branch, through the project's usual PR flow. Done when each line is current, or the user chose to keep it.
 
 6. **Close.**
    - Give the report path, the list of decisions from steps 4 and 5, and the hand-deletes from step 3.

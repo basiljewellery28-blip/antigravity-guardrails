@@ -199,33 +199,53 @@ function Get-ComparableBlob([string]$Repo, [string]$Sha) {
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
-    $buffer = New-Object System.IO.MemoryStream
-    $proc.StandardOutput.BaseStream.CopyTo($buffer)
-    $proc.WaitForExit()
+    try {
+        $buffer = New-Object System.IO.MemoryStream
+        $proc.StandardOutput.BaseStream.CopyTo($buffer)
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) { Stop-Sync "git cat-file blob $Sha failed in $Repo (exit $($proc.ExitCode))." }
+    } finally {
+        $proc.Dispose()
+    }
     return [System.Text.Encoding]::GetEncoding(28591).GetString($buffer.ToArray()).Replace("`r", "")
+}
+
+# Names joined for one report line, cut at $MaxListed.
+function Join-Limited([string[]]$Names) {
+    $shown = ($Names | Select-Object -First $MaxListed) -join ", "
+    if ($Names.Count -gt $MaxListed) { $shown += " and $($Names.Count - $MaxListed) more" }
+    return $shown
 }
 
 function Get-ComparableFile([string]$Path) {
     return [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($Path)).Replace("`r", "")
 }
 
-# Compares a project's copy of a skill with upstream folder $From at $Ref, never writing to it. Only the files the
-# copy holds are compared, so a copy may leave out upstream's repo files. Line endings do not count.
-# Stale when a held file differs, a held file is not upstream, or upstream added a file since $Since the copy lacks.
+# Compares a project's copy of a skill with upstream folder $From at $Ref, never writing to it. Line endings do
+# not count; file names compare case-sensitively. Returns a status: "current", "STALE (...)", or a problem.
+# A skill folder copy must hold every upstream file. A whole-repo copy ($From "") may leave out repo files such as
+# README and LICENSE, so only files upstream added since $Since count as missing.
 function Compare-ProjectCopy([string]$Repo, [string]$Ref, [string]$Since, [string]$From, [string]$To) {
-    if (-not (Test-Path -LiteralPath $To)) { return "not found" }
-    $tree = Invoke-Git $Repo @("ls-tree", "-r", "${Ref}:$From")
-    if (-not $tree.Ok) { return "upstream has no folder '$From'; fix the manifest" }
-    $blobs = @{}
+    if (-not (Test-Path -LiteralPath $To)) { return [PSCustomObject]@{ Status = "not found"; Problem = $true; Failed = $false } }
+    if (-not (Test-Path -LiteralPath $To -PathType Container)) {
+        return [PSCustomObject]@{ Status = "not a folder"; Problem = $true; Failed = $false }
+    }
+    # quotePath off: otherwise git prints a non-ASCII name as an escaped, quoted string.
+    $tree = Invoke-Git $Repo @("-c", "core.quotePath=false", "ls-tree", "-r", "${Ref}:$From")
+    if (-not $tree.Ok) {
+        return [PSCustomObject]@{ Status = "upstream has no folder '$From'; fix the manifest"; Problem = $true; Failed = $true }
+    }
+    $blobs = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
     foreach ($l in $tree.Lines) {
         $parts = $l -split "`t", 2
         $blobs[$parts[1]] = ($parts[0] -split ' ')[2]
     }
     $root = (Get-Item -LiteralPath $To).FullName.TrimEnd('\', '/')
-    $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force |
-        Where-Object { $_.FullName.Substring($root.Length) -notmatch '[\\/](__pycache__|\.git)[\\/]' })
-    $held = @{}
-    foreach ($f in $files) { $held[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = $f.FullName }
+    $held = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+    foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
+        $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+        if ($rel -notmatch '(^|/)(__pycache__|\.git)(/|$)') { $held[$rel] = $f.FullName }
+    }
 
     $notUpstream = @($held.Keys | Where-Object { -not $blobs.ContainsKey($_) } | Sort-Object)
     $shared = @($held.Keys | Where-Object { $blobs.ContainsKey($_) } | Sort-Object)
@@ -241,25 +261,22 @@ function Compare-ProjectCopy([string]$Repo, [string]$Ref, [string]$Since, [strin
             if ((Get-ComparableFile $paths[$i]) -ne (Get-ComparableBlob $Repo $want)) { $differs.Add($shared[$i]) }
         }
     }
-    $lacking = @()
-    if (Test-Commit $Repo $Since) {
-        $prefix = if ($From) { "$From/" } else { "" }
-        $diffArgs = @("diff", "--name-only", "--diff-filter=A", $Since, $Ref, "--")
-        if ($From) { $diffArgs += $From }
-        $lacking = @(Get-GitLine $Repo $diffArgs | ForEach-Object { $_.Substring($prefix.Length) } |
-            Where-Object { -not $held.ContainsKey($_) })
+    if ($From) {
+        $missing = @($blobs.Keys | Where-Object { -not $held.ContainsKey($_) } | Sort-Object)
+    } elseif (Test-Commit $Repo $Since) {
+        $missing = @(Get-GitLine $Repo @("-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=A", $Since, $Ref) |
+            Where-Object { -not $held.ContainsKey($_) } | Sort-Object)
+    } else {
+        $missing = @()
     }
 
     $reasons = @()
-    foreach ($part in @(@("differs", @($differs)), @("not upstream", $notUpstream), @("added upstream, not in copy", $lacking))) {
+    foreach ($part in @(@("differs", @($differs)), @("not upstream", $notUpstream), @("missing", $missing))) {
         $names = @($part[1])
-        if ($names.Count -eq 0) { continue }
-        $shown = ($names | Select-Object -First 10) -join ", "
-        if ($names.Count -gt 10) { $shown += " and $($names.Count - 10) more" }
-        $reasons += "$($part[0]): $shown"
+        if ($names.Count -gt 0) { $reasons += "$($part[0]): $(Join-Limited $names)" }
     }
-    if ($reasons.Count -eq 0) { return "current" }
-    return "STALE (upstream $(Get-ShortSha $Ref)): $($reasons -join '; ')"
+    $status = if ($reasons.Count -eq 0) { "current" } else { "STALE (upstream $(Get-ShortSha $Ref)): $($reasons -join '; ')" }
+    return [PSCustomObject]@{ Status = $status; Problem = $false; Failed = $false }
 }
 
 # --- Load and validate the manifest -------------------------------------------------------------
@@ -298,8 +315,12 @@ foreach ($c in $clones) {
     if ($kind -eq "copy" -and @(Get-ListField $c "skills").Count -eq 0) { Stop-Sync "Clone '$name': kind copy needs a 'skills' list." }
     if ($kind -eq "cli" -and @(Get-ListField $c "commands").Count -eq 0) { Stop-Sync "Clone '$name': kind cli needs a 'commands' list." }
     foreach ($p in @(Get-ListField $c "projects")) {
-        if ($null -eq $p.PSObject.Properties["from"] -or -not (Get-Field $p "to")) {
+        $from = Get-Field $p "from"
+        if ($from -isnot [string] -or -not (Get-Field $p "to")) {
             Stop-Sync "Clone '$name': each 'projects' entry needs 'from' and 'to' (from is `"`" for the repo root)."
+        }
+        if ($from -match '\\|/$|^/') {
+            Stop-Sync "Clone '$name': project 'from' '$from' must be a repo-relative folder with / separators and no trailing /."
         }
     }
     $path = Join-Path $Root $name
@@ -397,6 +418,9 @@ foreach ($c in $selected) {
     $rows.Add("| $name | $kind | $state | $detail |")
     if ($blocked) {
         $attention.Add("$name ($state): $detail")
+        foreach ($p in @(Get-ListField $c "projects")) {
+            $projects.Add("- $(Resolve-FullPath ([string](Get-Field $p 'to'))): not checked ($name is blocked)")
+        }
         continue
     }
 
@@ -498,7 +522,10 @@ foreach ($c in $selected) {
     # Uses the syncedAt from before this run, so files upstream added in this run are counted.
     foreach ($p in @(Get-ListField $c "projects")) {
         $dest = Resolve-FullPath ([string](Get-Field $p "to"))
-        $projects.Add("- ${dest}: $(Compare-ProjectCopy $repo $to $syncedAt ([string](Get-Field $p 'from')) $dest)")
+        $result = Compare-ProjectCopy $repo $to $syncedAt ([string](Get-Field $p "from")) $dest
+        $projects.Add("- ${dest}: $($result.Status)")
+        if ($result.Problem) { $attention.Add("${name}: project copy ${dest}: $($result.Status)") }
+        if ($result.Failed) { $failed = $true; $ok = $false }
     }
 
     if (-not $DryRun -and $ok) { Set-Field $c "syncedAt" $to }
