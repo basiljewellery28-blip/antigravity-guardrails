@@ -354,7 +354,8 @@ try {
     # skill-b is installed and then deleted upstream: it must be reported, never removed.
     foreach ($d in $skillDirA, $skillDirB) { Write-FixtureFile (Join-Path $d "skill-b/SKILL.md") "b v1`n" }
 
-    Push-UpstreamChange $alphaSeed @{ "skills/skill-a/SKILL.md" = "a v2`n"; "skills/skill-a/ref.md" = "ref`n" } @("skills/skill-b")
+    Push-UpstreamChange $alphaSeed @{ "skills/skill-a/SKILL.md" = "a v2`n"; "skills/skill-a/ref.md" = "ref`n"
+        "skills/skill-a/crlf.md" = "x`r`ny`r`n" } @("skills/skill-b")
     Push-UpstreamChange $betaSeed @{ "docs/guide.md" = "guide v2`n"; "other.txt" = "y`n" }
     Push-UpstreamChange $gammaSeed @{ "g.txt" = "g upstream`n" }
     Write-FixtureFile (Join-Path $gamma "local.txt") "local`n"
@@ -364,11 +365,30 @@ try {
     Push-UpstreamChange $deltaSeed @{ "d.txt" = "d upstream`n" }
     Write-FixtureFile (Join-Path $delta "d.txt") "local edit`n"
 
+    # Project copies of skill-a, compared with upstream and never written to. Line endings do not count.
+    $proj = Join-Path $base "projects"
+    Write-FixtureFile (Join-Path $proj "current/skill-a/SKILL.md") "a v2`r`n"
+    Write-FixtureFile (Join-Path $proj "current/skill-a/ref.md") "ref`n"
+    Write-FixtureFile (Join-Path $proj "current/skill-a/crlf.md") "x`ny`n"
+    Write-FixtureFile (Join-Path $proj "stale/skill-a/SKILL.md") "a v1`n"
+    Write-FixtureFile (Join-Path $proj "stale/skill-a/ref.md") "ref`n"
+    Write-FixtureFile (Join-Path $proj "stale/skill-a/crlf.md") "x`r`ny`r`n"
+    Write-FixtureFile (Join-Path $proj "lacking/skill-a/SKILL.md") "a v2`n"
+    # A copy of a whole repo (from the root) that holds only the files it needs.
+    Write-FixtureFile (Join-Path $proj "rooted/beta/docs/guide.md") "guide v2`n"
+    $projBefore = @(Get-ChildItem $proj -Recurse -File | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" })
+
     $manifestPath = Join-Path $root "sync-manifest.json"
     $manifest = [ordered]@{ clones = @(
-        [ordered]@{ name = "alpha"; kind = "copy"; skills = @("skills/*"); syncedAt = $old.alpha }
+        [ordered]@{ name = "alpha"; kind = "copy"; skills = @("skills/*"); syncedAt = $old.alpha
+                    projects = @(
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "current/skill-a") }
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "stale/skill-a") }
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "lacking/skill-a") }
+                        [ordered]@{ from = "skills/skill-a"; to = (Join-Path $proj "gone/skill-a") }) }
         [ordered]@{ name = "beta"; kind = "review"; watch = @("docs"); notes = "rewritten in guardrails"
-                    syncedAt = $old.beta; reviewedAt = $old.beta }
+                    syncedAt = $old.beta; reviewedAt = $old.beta
+                    projects = @([ordered]@{ from = ""; to = (Join-Path $proj "rooted/beta") }) }
         [ordered]@{ name = "gamma"; kind = "reference"; syncedAt = $old.gamma }
         [ordered]@{ name = "delta"; kind = "reference"; syncedAt = $old.delta }
     ) }
@@ -389,6 +409,13 @@ try {
     Assert-That "sync dry run copies nothing" (-not (Test-Path (Join-Path $skillDirA "skill-a"))) $r
     Assert-That "sync dry run leaves the manifest alone" ([System.IO.File]::ReadAllText($manifestPath) -eq $manifestBefore) $r
     Assert-That "sync dry run writes no report file" (-not (Test-Path (Join-Path $root "sync-reports"))) $r
+    # The dry run compares project copies with the fetched upstream, not the unmoved clone.
+    Assert-That "sync reports a project copy that matches upstream as current" ($r.Output -match "current[\\/]skill-a: current") $r
+    Assert-That "sync ignores line endings when comparing a project copy" ($r.Output -notmatch "current[\\/]skill-a: STALE") $r
+    Assert-That "sync lists the differing file of a stale project copy" ($r.Output -match "stale[\\/]skill-a: STALE.*SKILL\.md") $r
+    Assert-That "sync lists a file upstream added that a project copy lacks" ($r.Output -match "lacking[\\/]skill-a: STALE.*added upstream.*ref\.md") $r
+    Assert-That "sync reports a project copy that is not found" ($r.Output -match "gone[\\/]skill-a: not found") $r
+    Assert-That "sync compares a whole-repo copy only on the files it holds" ($r.Output -match "rooted[\\/]beta: current") $r
 
     # Real run, with paths relative to the working directory: copies must still verify.
     $r = Invoke-Gate $sync $base @("-Root", "upstream-skills",
@@ -414,6 +441,9 @@ try {
     Assert-That "sync run does not advance reviewedAt" ($byName["beta"].reviewedAt -eq $old.beta) $r
     Assert-That "sync run keeps syncedAt of a blocked clone" ($byName["gamma"].syncedAt -eq $old.gamma) $r
     Assert-That "sync run writes a report file" (@(Get-ChildItem (Join-Path $root "sync-reports") -Filter *.md -ErrorAction SilentlyContinue).Count -eq 1) $r
+    Assert-That "sync run still reports the stale project copy" ($r.Output -match "stale[\\/]skill-a: STALE") $r
+    $projAfter = @(Get-ChildItem $proj -Recurse -File | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" })
+    Assert-That "sync run never writes to a project copy" (@(Compare-Object $projBefore $projAfter).Count -eq 0) $r
 
     $r = Invoke-Gate $sync $base @("-Root", $root, "-MarkReviewed", "beta")
     $m = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
@@ -428,7 +458,8 @@ try {
     foreach ($case in @(
             @("copy without skills", '{ "name": "x", "kind": "copy", "syncedAt": "" }', "needs a 'skills' list"),
             @("review without reviewedAt", '{ "name": "x", "kind": "review", "syncedAt": "" }', "needs 'reviewedAt'"),
-            @("reference entry without syncedAt", '{ "name": "x", "kind": "reference" }', "needs 'syncedAt'"))) {
+            @("reference entry without syncedAt", '{ "name": "x", "kind": "reference" }', "needs 'syncedAt'"),
+            @("project copy without a destination", '{ "name": "x", "kind": "reference", "syncedAt": "", "projects": [ { "from": "s" } ] }', "needs 'from' and 'to'"))) {
         [System.IO.File]::WriteAllText((Join-Path $badRoot "sync-manifest.json"), "{ `"clones`": [ $($case[1]) ] }")
         Assert-GateFailure "sync rejects a $($case[0])" (Invoke-Gate $sync $badRoot @("-Root", $badRoot, "-DryRun")) $case[2]
     }

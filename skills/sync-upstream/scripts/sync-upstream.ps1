@@ -8,6 +8,8 @@
       cli        run the listed update commands (pip upgrade, reinstall, mirror)
       review     report upstream commits and files changed since reviewedAt; change nothing
       reference  pull only
+    A clone's optional 'projects' list names copies of its skills in other repos; each is compared with upstream,
+    ignoring line endings, and reported current or STALE. Project copies are never written.
     It never resets, deletes or force-pulls. A dirty, diverged or unfetchable clone is reported and left alone.
     -DryRun fetches and reports, and writes nothing.
     -MarkReviewed <names> only sets reviewedAt to each clone's HEAD, after the human has reviewed it.
@@ -179,6 +181,87 @@ function Copy-SkillFolder([string]$Source, [string[]]$Dirs) {
     return $problems.ToArray()
 }
 
+# Git blob ids of files on disk, in path order. Paths go as arguments in batches: piped stdin would carry a BOM on 5.1.
+function Get-FileBlobId([string]$Repo, [string[]]$Paths, [string[]]$HashArgs) {
+    $ids = @()
+    for ($i = 0; $i -lt $Paths.Count; $i += 50) {
+        $batch = @($Paths[$i..([Math]::Min($i + 49, $Paths.Count - 1))])
+        $ids += @(Get-GitLine $Repo ($HashArgs + @("--") + $batch))
+    }
+    return $ids
+}
+
+# A blob as Latin-1 text (one char per byte, so nothing is lost), CR removed, so CRLF and LF compare equal.
+# Read through a process stream: PowerShell's pipeline would decode the bytes with the console encoding.
+function Get-ComparableBlob([string]$Repo, [string]$Sha) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo "git"
+    $psi.Arguments = "-C `"$Repo`" cat-file blob $Sha"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $buffer = New-Object System.IO.MemoryStream
+    $proc.StandardOutput.BaseStream.CopyTo($buffer)
+    $proc.WaitForExit()
+    return [System.Text.Encoding]::GetEncoding(28591).GetString($buffer.ToArray()).Replace("`r", "")
+}
+
+function Get-ComparableFile([string]$Path) {
+    return [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($Path)).Replace("`r", "")
+}
+
+# Compares a project's copy of a skill with upstream folder $From at $Ref, never writing to it. Only the files the
+# copy holds are compared, so a copy may leave out upstream's repo files. Line endings do not count.
+# Stale when a held file differs, a held file is not upstream, or upstream added a file since $Since the copy lacks.
+function Compare-ProjectCopy([string]$Repo, [string]$Ref, [string]$Since, [string]$From, [string]$To) {
+    if (-not (Test-Path -LiteralPath $To)) { return "not found" }
+    $tree = Invoke-Git $Repo @("ls-tree", "-r", "${Ref}:$From")
+    if (-not $tree.Ok) { return "upstream has no folder '$From'; fix the manifest" }
+    $blobs = @{}
+    foreach ($l in $tree.Lines) {
+        $parts = $l -split "`t", 2
+        $blobs[$parts[1]] = ($parts[0] -split ' ')[2]
+    }
+    $root = (Get-Item -LiteralPath $To).FullName.TrimEnd('\', '/')
+    $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force |
+        Where-Object { $_.FullName.Substring($root.Length) -notmatch '[\\/](__pycache__|\.git)[\\/]' })
+    $held = @{}
+    foreach ($f in $files) { $held[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = $f.FullName }
+
+    $notUpstream = @($held.Keys | Where-Object { -not $blobs.ContainsKey($_) } | Sort-Object)
+    $shared = @($held.Keys | Where-Object { $blobs.ContainsKey($_) } | Sort-Object)
+    $differs = New-Object System.Collections.Generic.List[string]
+    if ($shared.Count -gt 0) {
+        $paths = @($shared | ForEach-Object { $held[$_] })
+        $normalised = @(Get-FileBlobId $Repo $paths @("-c", "core.autocrlf=true", "hash-object"))
+        $raw = @(Get-FileBlobId $Repo $paths @("hash-object", "--no-filters"))
+        for ($i = 0; $i -lt $shared.Count; $i++) {
+            $want = $blobs[$shared[$i]]
+            if ($normalised[$i] -eq $want -or $raw[$i] -eq $want) { continue }
+            # Upstream stored CRLF while the copy has LF: only a text compare can tell.
+            if ((Get-ComparableFile $paths[$i]) -ne (Get-ComparableBlob $Repo $want)) { $differs.Add($shared[$i]) }
+        }
+    }
+    $lacking = @()
+    if (Test-Commit $Repo $Since) {
+        $prefix = if ($From) { "$From/" } else { "" }
+        $diffArgs = @("diff", "--name-only", "--diff-filter=A", $Since, $Ref, "--")
+        if ($From) { $diffArgs += $From }
+        $lacking = @(Get-GitLine $Repo $diffArgs | ForEach-Object { $_.Substring($prefix.Length) } |
+            Where-Object { -not $held.ContainsKey($_) })
+    }
+
+    $reasons = @()
+    foreach ($part in @(@("differs", @($differs)), @("not upstream", $notUpstream), @("added upstream, not in copy", $lacking))) {
+        $names = @($part[1])
+        if ($names.Count -eq 0) { continue }
+        $shown = ($names | Select-Object -First 10) -join ", "
+        if ($names.Count -gt 10) { $shown += " and $($names.Count - 10) more" }
+        $reasons += "$($part[0]): $shown"
+    }
+    if ($reasons.Count -eq 0) { return "current" }
+    return "STALE (upstream $(Get-ShortSha $Ref)): $($reasons -join '; ')"
+}
+
 # --- Load and validate the manifest -------------------------------------------------------------
 $SkillDirs = @(Split-List $SkillDirs ([System.IO.Path]::PathSeparator))
 $Only = @(Split-List $Only ",")
@@ -214,6 +297,11 @@ foreach ($c in $clones) {
     }
     if ($kind -eq "copy" -and @(Get-ListField $c "skills").Count -eq 0) { Stop-Sync "Clone '$name': kind copy needs a 'skills' list." }
     if ($kind -eq "cli" -and @(Get-ListField $c "commands").Count -eq 0) { Stop-Sync "Clone '$name': kind cli needs a 'commands' list." }
+    foreach ($p in @(Get-ListField $c "projects")) {
+        if ($null -eq $p.PSObject.Properties["from"] -or -not (Get-Field $p "to")) {
+            Stop-Sync "Clone '$name': each 'projects' entry needs 'from' and 'to' (from is `"`" for the repo root)."
+        }
+    }
     $path = Join-Path $Root $name
     if (-not (Test-Path -LiteralPath (Join-Path $path ".git"))) { Stop-Sync "Clone '$name' not found at $path (no .git folder)." }
 }
@@ -245,6 +333,7 @@ $rows = New-Object System.Collections.Generic.List[string]
 $installed = New-Object System.Collections.Generic.List[string]
 $cliOut = New-Object System.Collections.Generic.List[string]
 $review = New-Object System.Collections.Generic.List[string]
+$projects = New-Object System.Collections.Generic.List[string]
 $attention = New-Object System.Collections.Generic.List[string]
 $failed = $false
 $selected = @($clones | Where-Object { $Only.Count -eq 0 -or $Only -contains $_.name })
@@ -406,6 +495,12 @@ foreach ($c in $selected) {
         "reference" { }
     }
 
+    # Uses the syncedAt from before this run, so files upstream added in this run are counted.
+    foreach ($p in @(Get-ListField $c "projects")) {
+        $dest = Resolve-FullPath ([string](Get-Field $p "to"))
+        $projects.Add("- ${dest}: $(Compare-ProjectCopy $repo $to $syncedAt ([string](Get-Field $p 'from')) $dest)")
+    }
+
     if (-not $DryRun -and $ok) { Set-Field $c "syncedAt" $to }
 }
 
@@ -430,6 +525,7 @@ foreach ($section in @(
         @("Installed copies", $installed),
         @("CLI updates", $cliOut),
         @("For your review (nothing applied)", $review),
+        @("Project copies (compared with upstream, never written)", $projects),
         @("Needs attention", @($attention | ForEach-Object { "- $_" })))) {
     if (@($section[1]).Count -gt 0) {
         $report.Add("")
