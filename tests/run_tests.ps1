@@ -513,6 +513,56 @@ try {
     [System.IO.File]::WriteAllText($lostManifest, (@{ clones = @(@{ name = "lost"; kind = "reference"; syncedAt = ""
         projects = @(@{ from = "skills/none"; to = (Join-Path $lostBase "copy") }) }) } | ConvertTo-Json -Depth 5))
     Assert-GateFailure "sync fails when a project copy's upstream folder is missing" (Invoke-Gate $sync $lostBase @("-Root", $lostRoot, "-DryRun")) "upstream has no folder 'skills/none'"
+
+    # localSkills and mirrors: dry run reports drift without writing; apply copies and verifies hashes.
+    $localBase = New-Fixture
+    $localRoot = Join-Path $localBase "upstream-skills"
+    New-Item -ItemType Directory -Path $localRoot | Out-Null
+    $null = New-UpstreamClone $localBase $localRoot "solo" @{ "README.md" = "solo`n" }
+    $vaultSkill = Join-Path $localBase "vault/skills/my-skill"
+    Write-FixtureFile (Join-Path $vaultSkill "SKILL.md") "v2`n"
+    $localDirA = Join-Path $localBase "claude-skills"
+    $localDirB = Join-Path $localBase "gemini-skills"
+    $localDirsArg = $localDirA + [System.IO.Path]::PathSeparator + $localDirB
+    Write-FixtureFile (Join-Path $localDirA "my-skill/SKILL.md") "v1`n"
+    $mirrorSrc = Join-Path $localBase "home/CLAUDE.md"
+    $mirrorDst = Join-Path $localRoot "global-CLAUDE.md"
+    Write-FixtureFile $mirrorSrc "global v2`n"
+    Write-FixtureFile $mirrorDst "global v1`n"
+    $localManifest = Join-Path $localRoot "sync-manifest.json"
+    [System.IO.File]::WriteAllText($localManifest, ([ordered]@{
+        clones = @([ordered]@{ name = "solo"; kind = "reference"; syncedAt = (Get-Head (Join-Path $localRoot "solo")) })
+        localSkills = @($vaultSkill)
+        mirrors = @([ordered]@{ from = $mirrorSrc; to = $mirrorDst })
+    } | ConvertTo-Json -Depth 5))
+
+    $r = Invoke-Gate $sync $localBase @("-Root", $localRoot, "-SkillDirs", $localDirsArg, "-DryRun")
+    Assert-That "sync dry run exits 0 with local drift" ($r.ExitCode -eq 0) $r
+    Assert-That "sync dry run reports localSkills drift" ($r.Output -match "my-skill: DRIFT") $r
+    Assert-That "sync dry run reports mirror drift" ($r.Output -match "global-CLAUDE\.md: DRIFT \(hash differs") $r
+    Assert-That "sync dry run leaves localSkills and mirrors untouched" (
+        [System.IO.File]::ReadAllText((Join-Path $localDirA "my-skill/SKILL.md")) -eq "v1`n" -and
+        -not (Test-Path (Join-Path $localDirB "my-skill/SKILL.md")) -and
+        [System.IO.File]::ReadAllText($mirrorDst) -eq "global v1`n") $r
+
+    $r = Invoke-Gate $sync $localBase @("-Root", $localRoot, "-SkillDirs", $localDirsArg)
+    Assert-That "sync run exits 0 after copying local mirrors" ($r.ExitCode -eq 0) $r
+    Assert-That "sync run copies localSkills to both dirs with matching hash" (
+        (Get-FileHash (Join-Path $localDirA "my-skill/SKILL.md")).Hash -eq (Get-FileHash (Join-Path $vaultSkill "SKILL.md")).Hash -and
+        (Get-FileHash (Join-Path $localDirB "my-skill/SKILL.md")).Hash -eq (Get-FileHash (Join-Path $vaultSkill "SKILL.md")).Hash) $r
+    Assert-That "sync run copies mirror file with matching hash" (
+        (Get-FileHash $mirrorDst).Hash -eq (Get-FileHash $mirrorSrc).Hash) $r
+
+    [System.IO.File]::WriteAllText($localManifest, ([ordered]@{
+        clones = @([ordered]@{ name = "solo"; kind = "reference"; syncedAt = (Get-Head (Join-Path $localRoot "solo")) })
+        localSkills = @((Join-Path $localBase "missing-skill"))
+    } | ConvertTo-Json -Depth 5))
+    Assert-GateFailure "sync fails when a localSkills folder is missing" `
+        (Invoke-Gate $sync $localBase @("-Root", $localRoot, "-SkillDirs", $localDirsArg, "-DryRun")) "missing-skill: not found"
+
+    [System.IO.File]::WriteAllText($localManifest, '{ "clones": [ { "name": "solo", "kind": "reference", "syncedAt": "" } ], "mirrors": [ { "from": "a" } ] }')
+    Assert-GateFailure "sync rejects a mirror entry without to" `
+        (Invoke-Gate $sync $localBase @("-Root", $localRoot, "-DryRun")) "needs non-empty 'from' and 'to'"
 } finally {
     foreach ($v in $savedGitEnv.Keys) { [Environment]::SetEnvironmentVariable($v, $savedGitEnv[$v]) }
 }
