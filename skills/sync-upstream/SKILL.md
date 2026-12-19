@@ -22,6 +22,13 @@ Each clone in the manifest has a kind:
 Any clone can also list `projects`: copies of its skills inside other repos. The script compares each copy with
 upstream and reports it current or STALE, and never writes to it.
 
+Two optional top-level lists close manual-copy drift on local files (both run unless `-Only` is set):
+
+- **`localSkills`**: local skill folder paths (for example in the Obsidian vault) copied into `~/.claude/skills` and
+  `~/.gemini/config/skills` with every file hash verified.
+- **`mirrors`**: `{ "from", "to" }` file pairs (for example `~/.claude/CLAUDE.md` to
+  `upstream-skills/global-CLAUDE.md`) copied and hash-verified.
+
 The script fast-forwards only a clean clone that is behind. A dirty, diverged or ahead clone is **blocked**: it is
 reported and left alone.
 
@@ -73,7 +80,8 @@ reported and left alone.
 
 6. **Close.**
    - Give the report path, the list of decisions from steps 4 and 5, and the hand-deletes from step 3.
-   - If `~/.claude/CLAUDE.md` changed, copy it to `upstream-skills/global-CLAUDE.md`.
+   - Check the "Local mirrors" lines (`localSkills` and `mirrors`, including `global-CLAUDE.md`) are current or
+     copied with matching hashes.
    - Remind the user to run `~/Dev Projects/backup-to-e.ps1` once drive E: is plugged in.
 
 ## Adding or changing a clone

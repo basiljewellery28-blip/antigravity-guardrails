@@ -10,6 +10,8 @@
       reference  pull only
     A clone's optional 'projects' list names copies of its skills in other repos; each is compared with upstream,
     ignoring line endings, and reported current or STALE. Project copies are never written.
+    Optional top-level 'localSkills' (skill folder paths) are copied into every skill dir and hash-verified;
+    optional top-level 'mirrors' ({ from, to } file pairs) are copied and hash-verified. Both run unless -Only is set.
     It never resets, deletes or force-pulls. A dirty, diverged or unfetchable clone is reported and left alone.
     -DryRun fetches and reports, and writes nothing.
     -MarkReviewed <names> only sets reviewedAt to each clone's HEAD, after the human has reviewed it.
@@ -150,6 +152,37 @@ function Get-HostExe {
     if ($PSVersionTable.PSEdition -eq "Desktop") { return Join-Path $PSHOME "powershell.exe" }
     # Not the process path: a dotnet-tool pwsh reports dotnet.exe, which cannot run -Command.
     return (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
+}
+
+# Checks a local skill folder against each skill dir without writing anything.
+function Compare-LocalSkillFolder([string]$Source, [string[]]$Dirs) {
+    $drift = New-Object System.Collections.Generic.List[string]
+    $Source = (Get-Item -LiteralPath $Source).FullName.TrimEnd('\', '/')
+    $leaf = Split-Path $Source -Leaf
+    $srcRel = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $Source -Recurse -File)) {
+        $srcRel[$f.FullName.Substring($Source.Length).TrimStart('\', '/')] = (Get-FileHash -LiteralPath $f.FullName).Hash
+    }
+    foreach ($d in $Dirs) {
+        $dest = Join-Path $d $leaf
+        if (-not (Test-Path -LiteralPath $dest -PathType Container)) {
+            $drift.Add("missing in $d")
+            continue
+        }
+        foreach ($rel in ($srcRel.Keys | Sort-Object)) {
+            $target = Join-Path $dest $rel
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                $drift.Add("missing: $target")
+            } elseif ((Get-FileHash -LiteralPath $target).Hash -ne $srcRel[$rel]) {
+                $drift.Add("differs: $target")
+            }
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $dest -Recurse -File)) {
+            $rel = $f.FullName.Substring($dest.Length).TrimStart('\', '/')
+            if (-not $srcRel.ContainsKey($rel)) { $drift.Add("extra: $($f.FullName)") }
+        }
+    }
+    return $drift.ToArray()
 }
 
 # Copies one skill folder into each skill dir, then checks every source file arrived with the same hash.
@@ -298,6 +331,20 @@ try {
 }
 $clones = @(Get-Field $data "clones")
 if ($clones.Count -eq 0 -or $null -eq $clones[0]) { Stop-Sync "Manifest has no 'clones' list: $Manifest" }
+$localSkills = @(Get-ListField $data "localSkills")
+foreach ($ls in $localSkills) {
+    if ($ls -isnot [string] -or -not $ls.Trim()) {
+        Stop-Sync "Each 'localSkills' entry must be a non-empty folder path."
+    }
+}
+$mirrors = @(Get-ListField $data "mirrors")
+foreach ($mr in $mirrors) {
+    $from = Get-Field $mr "from"
+    $to = Get-Field $mr "to"
+    if ($from -isnot [string] -or -not $from.Trim() -or $to -isnot [string] -or -not $to.Trim()) {
+        Stop-Sync "Each 'mirrors' entry needs non-empty 'from' and 'to' file paths."
+    }
+}
 
 foreach ($c in $clones) {
     $name = Get-Field $c "name"
@@ -355,6 +402,7 @@ $installed = New-Object System.Collections.Generic.List[string]
 $cliOut = New-Object System.Collections.Generic.List[string]
 $review = New-Object System.Collections.Generic.List[string]
 $projects = New-Object System.Collections.Generic.List[string]
+$localOut = New-Object System.Collections.Generic.List[string]
 $attention = New-Object System.Collections.Generic.List[string]
 $failed = $false
 $selected = @($clones | Where-Object { $Only.Count -eq 0 -or $Only -contains $_.name })
@@ -537,6 +585,61 @@ if ($Only.Count -eq 0) {
             $attention.Add("$($d.Name): a clone on disk that is not in the manifest")
         }
     }
+    foreach ($ls in $localSkills) {
+        $src = Resolve-FullPath ([string]$ls)
+        if (-not (Test-Path -LiteralPath $src -PathType Container)) {
+            $localOut.Add("- ${src}: not found")
+            $attention.Add("localSkills: ${src}: not found")
+            $failed = $true
+            continue
+        }
+        if ($DryRun) {
+            $drift = @(Compare-LocalSkillFolder $src $SkillDirs)
+            if ($drift.Count -eq 0) {
+                $localOut.Add("- ${src}: current ($($SkillDirs.Count) skill dirs)")
+            } else {
+                $localOut.Add("- ${src}: DRIFT (would copy into $($SkillDirs.Count) skill dirs): $(Join-Limited $drift)")
+                $attention.Add("localSkills: ${src}: DRIFT ($(Join-Limited $drift))")
+            }
+        } else {
+            $problems = @(Copy-SkillFolder $src $SkillDirs)
+            $mismatch = @($problems | Where-Object { $_ -like "hash mismatch*" })
+            if ($mismatch.Count -gt 0) { $failed = $true }
+            foreach ($p in $problems) { $attention.Add("localSkills: ${src}: $p") }
+            $localOut.Add("- ${src}: copied into $($SkillDirs.Count) skill dirs; " +
+                $(if ($mismatch.Count -eq 0) { "every file hash matches" } else { "$($mismatch.Count) HASH MISMATCHES" }))
+        }
+    }
+    foreach ($mr in $mirrors) {
+        $from = Resolve-FullPath ([string](Get-Field $mr "from"))
+        $to = Resolve-FullPath ([string](Get-Field $mr "to"))
+        if (-not (Test-Path -LiteralPath $from -PathType Leaf)) {
+            $localOut.Add("- ${from} -> ${to}: source not found")
+            $attention.Add("mirrors: ${from}: not found")
+            $failed = $true
+            continue
+        }
+        $fromHash = (Get-FileHash -LiteralPath $from).Hash
+        $toExists = Test-Path -LiteralPath $to -PathType Leaf
+        $inSync = $toExists -and ((Get-FileHash -LiteralPath $to).Hash -eq $fromHash)
+        if ($inSync) {
+            $localOut.Add("- ${from} -> ${to}: current")
+        } elseif ($DryRun) {
+            $why = if (-not $toExists) { "missing" } else { "hash differs" }
+            $localOut.Add("- ${from} -> ${to}: DRIFT ($why; would copy)")
+            $attention.Add("mirrors: ${from} -> ${to}: $why")
+        } else {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath $from -Destination $to -Force
+            if ((Test-Path -LiteralPath $to -PathType Leaf) -and (Get-FileHash -LiteralPath $to).Hash -eq $fromHash) {
+                $localOut.Add("- ${from} -> ${to}: copied; hash matches")
+            } else {
+                $localOut.Add("- ${from} -> ${to}: HASH MISMATCH after copy")
+                $attention.Add("mirrors: ${from} -> ${to}: hash mismatch after copy")
+                $failed = $true
+            }
+        }
+    }
 }
 
 # --- Report ---------------------------------------------------------------------------------------
@@ -553,6 +656,7 @@ foreach ($section in @(
         @("CLI updates", $cliOut),
         @("For your review (nothing applied)", $review),
         @("Project copies (compared with upstream, never written)", $projects),
+        @("Local mirrors", $localOut),
         @("Needs attention", @($attention | ForEach-Object { "- $_" })))) {
     if (@($section[1]).Count -gt 0) {
         $report.Add("")
